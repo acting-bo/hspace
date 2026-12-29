@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { readerWidget } from "../src/html";
 
+const navOf = (current: number, titles = ["一", "二", "三"]) => ({
+  collectionTitle: "教程",
+  docs: titles.map((title, i) => ({ index: i + 1, title })),
+  current,
+});
+
 describe("readerWidget", () => {
   it("有 nav 时含篇目与位置角标", () => {
     const out = readerWidget({
@@ -65,5 +71,72 @@ describe("readerWidget", () => {
     });
     // 这些页面没有 .side 桌面侧栏,若隐藏胶囊将导致桌面端完全无法在篇目间导航(功能回归)
     expect(out).not.toContain("@media(min-width:1100px){.pill,.panel{display:none");
+  });
+
+  it("合集篇目 ≥2:三段式胶囊,首篇左灰右亮", () => {
+    const out = readerWidget({ nav: navOf(1), toc: [], prefs: false });
+    expect(out).toContain('class=\\"pill nav\\"');
+    expect(out).toContain('class=\\"mid\\" id=\\"p\\"');
+    expect(out).toContain('class=\\"navbtn prev off\\" aria-disabled=\\"true\\"');
+    expect(out).toContain('class=\\"navbtn next\\" href=\\"/2\\"');
+    expect(out).toContain('title=\\"下一篇：二\\"');
+    expect(out).toContain('aria-label=\\"下一篇：二\\"');
+    expect(out).not.toContain('href=\\"/0\\"');
+  });
+
+  it("合集篇目 ≥2:末篇左亮右灰", () => {
+    const out = readerWidget({ nav: navOf(3), toc: [], prefs: false });
+    expect(out).toContain('class=\\"navbtn prev\\" href=\\"/2\\"');
+    expect(out).toContain('class=\\"navbtn next off\\" aria-disabled=\\"true\\"');
+    expect(out).toContain('title=\\"上一篇：二\\"');
+    expect(out).toContain('aria-label=\\"上一篇：二\\"');
+    expect(out).not.toContain('href=\\"/4\\"');
+  });
+
+  it("合集篇目 ≥2:中间篇左右均亮,箭头直跳相邻篇", () => {
+    const out = readerWidget({ nav: navOf(2), toc: [], prefs: false });
+    expect(out).toContain('class=\\"navbtn prev\\" href=\\"/1\\"');
+    expect(out).toContain('class=\\"navbtn next\\" href=\\"/3\\"');
+    expect(out).toContain('title=\\"上一篇：一\\"');
+    expect(out).toContain('title=\\"下一篇：三\\"');
+    expect(out).not.toContain('aria-disabled=\\"true\\"');
+  });
+
+  it("合集篇目 ≥2:三段间有分隔线,箭头热区与安全区样式到位", () => {
+    const out = readerWidget({ nav: navOf(2), toc: [], prefs: false });
+    expect(out).toContain("rgba(255,255,255,.14)");
+    expect(out).toContain("min-width:36px");
+    expect(out).toContain("max(16px, env(safe-area-inset-bottom))");
+  });
+
+  it("合集篇目 ≥2:相邻篇标题做 HTML 转义(无 XSS)", () => {
+    const out = readerWidget({
+      nav: navOf(2, ['<img src=x onerror=alert(1)>', 'a" onmouseover="alert(1)', "正常"]),
+      toc: [],
+      prefs: false,
+    });
+    expect(out).toContain('上一篇：&lt;img src=x onerror=alert(1)&gt;');
+    expect(out).toContain('a&quot; onmouseover=&quot;alert(1)');
+    expect(out).not.toContain("\\u003cimg");
+    expect(out).not.toContain('onmouseover=\\"');
+  });
+
+  it("独立单篇:不出现左右翻页箭头", () => {
+    const out = readerWidget({ toc: [], prefs: true });
+    expect(out).not.toContain('class=\\"navbtn');
+    expect(out).not.toContain("‹");
+    expect(out).not.toContain("›");
+  });
+
+  it("合集篇数 <2:回退单按钮胶囊,不出现箭头", () => {
+    const out = readerWidget({ nav: navOf(1, ["只有一篇"]), toc: [], prefs: false });
+    expect(out).not.toContain('class=\\"navbtn');
+    expect(out).not.toContain("‹");
+    expect(out).toContain("目录 · 1/1\\u003c/button>");
+  });
+
+  it("合集篇目在 deskHidden 场景仍应用桌面隐藏规则", () => {
+    const out = readerWidget({ nav: navOf(2, ["一", "二"]), toc: [], prefs: false, deskHidden: true });
+    expect(out).toContain("@media(min-width:1100px){.pill,.panel{display:none");
   });
 });

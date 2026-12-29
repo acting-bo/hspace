@@ -393,13 +393,28 @@ export function tocPage(collectionTitle: string, docs: NavDoc[], meta: string, s
  * 用 Shadow DOM 与页面彻底样式隔离;只往 body 追加一个宿主 + 一段 IIFE。
  * prefs 段的按钮通过设置 :root 的 --reading-size/--reading-width 变量并写 localStorage 生效
  * (仅对我们的阅读模板有效,裸 html 篇目传 prefs:false)。
+ * 合集(篇数 ≥ 2)时胶囊为三段式 `‹ | ● 目录 · n/N | ›`:左右箭头是原生超链接直跳相邻篇,
+ * 首尾篇用置灰占位(同等宽度,不隐藏)防止连续翻页时胶囊宽度跳动;单篇仍为单按钮胶囊。
  */
 export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs: boolean; deskHidden?: boolean }): string {
   const { nav, toc, prefs, deskHidden } = opts;
+  const isCollection = !!nav && nav.docs.length >= 2;
   const pos = nav ? ` · ${nav.current}/${nav.docs.length}` : "";
   const title = nav ? esc(nav.collectionTitle) : "阅读工具";
   // 胶囊标签:合集显示「目录 · n/N」,独立单篇(仅偏好/无篇目)显示「阅读工具」
   const pillLabel = nav ? `目录${pos}` : "阅读工具";
+
+  // 相邻篇(仅在合集且篇数 ≥ 2 时启用;首尾篇分别缺省为置灰占位)
+  const prevDoc = isCollection ? nav!.docs.find((d) => d.index === nav!.current - 1) : undefined;
+  const nextDoc = isCollection ? nav!.docs.find((d) => d.index === nav!.current + 1) : undefined;
+  const prevLabel = prevDoc ? `上一篇：${esc(prevDoc.title)}` : "已是第一篇";
+  const nextLabel = nextDoc ? `下一篇：${esc(nextDoc.title)}` : "已是最后一篇";
+  const prevNav = prevDoc
+    ? `<a class="navbtn prev" href="/${prevDoc.index}" title="${prevLabel}" aria-label="${prevLabel}">‹</a>`
+    : `<span class="navbtn prev off" aria-disabled="true" title="${prevLabel}" aria-label="${prevLabel}">‹</span>`;
+  const nextNav = nextDoc
+    ? `<a class="navbtn next" href="/${nextDoc.index}" title="${nextLabel}" aria-label="${nextLabel}">›</a>`
+    : `<span class="navbtn next off" aria-disabled="true" title="${nextLabel}" aria-label="${nextLabel}">›</span>`;
 
   const docsSection = nav
     ? `<div class="sec"><div class="lb">合集</div>` +
@@ -437,11 +452,21 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
     `<style>
       :host{all:initial}
       *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif}
-      .pill{position:fixed;left:16px;bottom:16px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;
+      .pill{position:fixed;left:16px;bottom:16px;bottom:max(16px, env(safe-area-inset-bottom));z-index:2147483647;display:inline-flex;align-items:center;gap:8px;
             padding:9px 14px;background:#1A1D24;color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:999px;
             box-shadow:0 4px 18px rgba(0,0,0,.32);cursor:pointer;font-size:13px;font-weight:600;line-height:1}
       .pill .dot{width:7px;height:7px;border-radius:50%;background:#F0784F}
-      .panel{position:fixed;left:16px;bottom:64px;z-index:2147483647;width:280px;max-width:calc(100vw - 32px);
+      .pill.nav{gap:0;padding:0;height:38px;align-items:stretch;overflow:hidden;cursor:default}
+      .pill.nav .navbtn{display:inline-flex;align-items:center;justify-content:center;min-width:36px;padding:0 6px;
+            color:#fff;text-decoration:none;font-size:19px;font-weight:700;line-height:1;cursor:pointer}
+      .pill.nav .navbtn:hover{background:rgba(255,255,255,.12)}
+      .pill.nav .navbtn.off{opacity:.3;cursor:default}
+      .pill.nav .navbtn.off:hover{background:none}
+      .pill.nav .sep{width:1px;flex:none;align-self:stretch;background:rgba(255,255,255,.14)}
+      .pill.nav .mid{display:inline-flex;align-items:center;gap:8px;height:100%;padding:0 12px;border:0;background:transparent;
+            color:inherit;font:inherit;cursor:pointer}
+      .pill.nav .mid:hover{background:rgba(255,255,255,.12)}
+      .panel{position:fixed;left:16px;bottom:64px;bottom:calc(max(16px, env(safe-area-inset-bottom)) + 48px);z-index:2147483647;width:280px;max-width:calc(100vw - 32px);
              background:#fff;color:#1d1d1f;border:1px solid #e5e2dd;border-radius:14px;overflow:hidden;
              box-shadow:0 16px 44px rgba(0,0,0,.24);display:none;animation:pop .16s ease-out}
       .panel.open{display:block}
@@ -475,7 +500,14 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
       @media(prefers-reduced-motion:reduce){.panel{animation:none}}
       ${deskHide}
     </style>
-    <button class="pill" id="p" aria-label="打开阅读工具"><span class="dot"></span>${pillLabel}</button>
+    ${
+      isCollection
+        ? `<div class="pill nav" role="group" aria-label="篇目导航">` +
+          `${prevNav}<span class="sep" aria-hidden="true"></span>` +
+          `<button class="mid" id="p" type="button" aria-label="打开目录" aria-expanded="false"><span class="dot"></span>${pillLabel}</button>` +
+          `<span class="sep" aria-hidden="true"></span>${nextNav}</div>`
+        : `<button class="pill" id="p" type="button" aria-label="打开阅读工具"><span class="dot"></span>${pillLabel}</button>`
+    }
     <div class="panel" id="n" role="dialog" aria-label="阅读工具">
       <div class="hd"><span class="t">${title}</span><span class="x" id="x" aria-label="关闭">×</span></div>
       <div class="body">${docsSection}${tocSection}${prefsSection}</div>
@@ -487,8 +519,8 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
     `<div id="hspace-nav-host"></div><script>(function(){try{` +
     `var h=document.getElementById('hspace-nav-host');var r=h.attachShadow({mode:'open'});r.innerHTML=${json};` +
     `var p=r.getElementById('p'),n=r.getElementById('n'),x=r.getElementById('x');` +
-    `p.addEventListener('click',function(){n.classList.toggle('open')});` +
-    `x.addEventListener('click',function(){n.classList.remove('open')});` +
+    `p.addEventListener('click',function(){n.classList.toggle('open');if(p.setAttribute)p.setAttribute('aria-expanded',n.classList.contains('open')?'true':'false')});` +
+    `x.addEventListener('click',function(){n.classList.remove('open');if(p.setAttribute)p.setAttribute('aria-expanded','false')});` +
     // TOC 点击后收起面板(锚点跳转由 href 原生完成)
     `r.querySelectorAll('.toc').forEach(function(a){a.addEventListener('click',function(){n.classList.remove('open')})});` +
     // 偏好:读 localStorage 高亮当前档;点击写入并设置 :root 变量
