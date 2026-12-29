@@ -627,11 +627,11 @@ function consolePage(d: ConsoleData): string {
           if (!changes.length) return;
           lines.push(data.isCollection ? "## #" + doc.index + " " + doc.title : "# " + doc.title);
           changes.forEach(function (r) {
-            lines.push("- **" + r.reviewerName + "** (" + fmtTs(r.createdAt) + "): " + (r.comment || "").replace(/\n/g, " "));
+            lines.push("- **" + r.reviewerName + "** (" + fmtTs(r.createdAt) + "): " + (r.comment || "").replace(/\\n/g, " "));
           });
           lines.push("");
         });
-        return lines.join("\n").trim();
+        return lines.join("\\n").trim();
       }
 
       copyBtn.onclick = function () {

@@ -164,3 +164,39 @@ describe("表态校验失败页", () => {
     expect(out).toContain("返回上一页（保留已填内容）");
   });
 });
+
+describe("内联脚本语法", () => {
+  const scriptsOf = (html: string) =>
+    [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+
+  it("审批阅读页与 HTML 表态入口的内联脚本均可编译", () => {
+    const md = readingPage({
+      title: "T",
+      articleHtml: "<p>x</p>",
+      toc: [],
+      review: baseReview({ isCollection: true, docIndex: 1 }),
+    });
+    const html = injectHtmlReview(
+      "<!doctype html><html><body>x</body></html>",
+      {
+        version: 1,
+        docIndex: 0,
+        status: "pending",
+        overallStatus: "pending",
+        approved: 0,
+        total: 1,
+        changesRequested: 0,
+        pending: 1,
+        reviewer: { mode: "input" },
+        entries: [],
+        isCollection: false,
+      },
+    );
+    const err = reviewErrorPage("err", "/");
+    for (const body of [md, html, err]) {
+      const scripts = scriptsOf(body);
+      expect(scripts.length).toBeGreaterThan(0);
+      for (const s of scripts) expect(() => new Function(s)).not.toThrow();
+    }
+  });
+});

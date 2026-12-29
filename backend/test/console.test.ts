@@ -118,6 +118,10 @@ describe("console 审批汇总", () => {
     // 审核面板 JS 与复制按钮逻辑已注入
     expect(html).toContain("function loadReviews");
     expect(html).toContain("Copy changes (Markdown)");
+    // 内联脚本语法必须合法（new Function 只编译、不执行）
+    const script = html.slice(html.indexOf("<script>") + "<script>".length, html.lastIndexOf("</script>"));
+    expect(script.length).toBeGreaterThan(100);
+    expect(() => new Function(script)).not.toThrow();
     // 用户输入的文件名被转义，不产生可执行脚本
     expect(html).not.toContain("审稿合集<script>alert(1)</script>");
     expect(html).toContain("审稿合集&lt;script&gt;alert(1)&lt;/script&gt;");
