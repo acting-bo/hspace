@@ -7,6 +7,8 @@ export interface PublishResult {
   passwordProtected: boolean;
   editToken: string | null;
   docs?: { index: number; title: string }[]; // 合集时返回
+  approvalEnabled?: boolean;
+  images?: number;
 }
 
 export interface CollectionFile {
@@ -23,6 +25,8 @@ export interface PublishOptions {
   filename?: string;
   password?: string;
   expiresIn?: number | null; // 秒；后端钳制在档内上限(匿名 7 天 / 登录 30 天);没有永久链接
+  approval?: boolean;
+  images?: { sessionId: string; token: string; ids: string[] };
 }
 
 /** 一键链接:密码进 fragment(从不发给服务器)。密码不是链接安全字符时退回裸 URL。 */
@@ -141,6 +145,84 @@ export class ApiClient {
     });
     await this.parse(res);
   }
+
+  async createImageSession(): Promise<ImageSession> {
+    const res = await fetch(`${this.baseUrl}/images/sessions`, {
+      method: "POST",
+      headers: this.headers(),
+      body: "{}",
+    });
+    return this.parse(res);
+  }
+
+  async uploadImage(
+    sessionId: string,
+    uploadToken: string,
+    mime: string,
+    bytes: Uint8Array,
+    idempotencyKey?: string,
+  ): Promise<{ id: string; mime: string; sizeBytes: number }> {
+    const headers: Record<string, string> = {
+      "Content-Type": mime,
+      Authorization: `Bearer ${uploadToken}`,
+    };
+    if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+    const res = await fetch(`${this.baseUrl}/images/sessions/${encodeURIComponent(sessionId)}/upload`, {
+      method: "POST",
+      headers,
+      body: bytes as unknown as BodyInit,
+    });
+    return this.parse(res);
+  }
+
+  async reviews(slug: string, version: "current" | "all" | number = "current", editToken?: string): Promise<ReviewsResult> {
+    const res = await fetch(`${this.baseUrl}/pages/${slug}/reviews?version=${version}`, {
+      headers: this.headers(editToken ? { "X-Edit-Token": editToken } : {}),
+    });
+    return this.parse(res);
+  }
+}
+
+export interface ImageSession {
+  sessionId: string;
+  uploadToken: string;
+  expiresAt: string;
+  limits: { maxImages: number; maxImageBytes: number; maxTotalBytes: number };
+}
+
+export interface ReviewEntry {
+  id: string;
+  pageVersion: number;
+  docIndex: number;
+  docTitle: string | null;
+  grantId: string | null;
+  reviewerName: string;
+  decision: "approved" | "changes_requested";
+  comment: string | null;
+  createdAt: number;
+}
+
+export interface ReviewDocSummary {
+  index: number;
+  title: string;
+  status: "pending" | "approved" | "changes_requested" | "updated_pending";
+  reviews: ReviewEntry[];
+}
+
+export interface ReviewVersionSummary {
+  version: number;
+  overallStatus: "pending" | "approved" | "changes_requested" | "in_review" | "updated_pending";
+  counts: { total: number; approved: number; changesRequested: number; pending: number; updatedPending: number };
+  docs: ReviewDocSummary[];
+}
+
+export interface ReviewsResult extends ReviewVersionSummary {
+  slug: string;
+  approvalEnabled: boolean;
+  isCollection: boolean;
+  currentVersion: number;
+  versions: ReviewVersionSummary[];
+  reviews: ReviewEntry[];
 }
 
 export interface Version {
@@ -174,6 +256,14 @@ export interface PageStats {
   isCollection: boolean;
   version: number;
   updatedAt: string | null;
+  approvalEnabled?: boolean;
+  reviewSummary?: {
+    overallStatus: string;
+    approved: number;
+    changesRequested: number;
+    pending: number;
+    total: number;
+  } | null;
 }
 
 export function errorMessage(e: unknown): string {
@@ -194,6 +284,14 @@ export function errorMessage(e: unknown): string {
       expired: "This link has expired and can't be changed — republish to share again.",
       forbidden: "You don't have permission to modify this page.",
       not_found: "Page doesn't exist or was deleted.",
+      image_too_large: "Image exceeds the per-image size limit (anonymous 1 MB, signed in 5 MB).",
+      invalid_image_type: "Unsupported image type (PNG / JPEG / WebP / GIF only; SVG is not accepted).",
+      too_many_images: "Too many images (anonymous: 10, signed in: 100).",
+      image_total_too_large: "Total image size exceeds the upload limit.",
+      session_expired: "Image upload session expired — publish again.",
+      session_consumed: "Image upload session was already used — publish again.",
+      invalid_image: "An image doesn't belong to this upload session.",
+      unknown_image_ref: "The document references an image that wasn't uploaded with it.",
     };
     return map[e.code] ?? `Request failed (${e.status} ${e.code}).`;
   }

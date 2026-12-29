@@ -6,7 +6,7 @@ export function openapiSpec(origin: string): Record<string, unknown> {
     openapi: "3.0.3",
     info: {
       title: "HSpace API",
-      version: "0.2.1",
+      version: "0.3.0",
       license: { name: "MIT" },
       description:
         "私密分享 AI 生成的内容:把一段 HTML/Markdown(或一批文档的合集)发布成带密码的公开链接。\n\n" +
@@ -14,7 +14,9 @@ export function openapiSpec(origin: string): Record<string, unknown> {
         "- 私密是产品默认。要让页面受保护,必须在 `password` 里传一个访问密码(建议生成 4 位数字);" +
         "省略 `password` 会创建任何人可访问的公开页面。\n" +
         "- 发布成功后请把返回的 `url` 和你使用的密码**一起**转达给用户——没有密码无法访问。\n" +
-        "- Markdown 会被渲染成排版精良的阅读页;合集(`files`)会生成一个目录页与逐篇导航。",
+        "- Markdown 会被渲染成排版精良的阅读页;合集(`files`)会生成一个目录页与逐篇导航。\n" +
+        "- 审批模式:`approval: true` 开启后,审稿人无需登录即可在阅读页「通过 / 需修改」逐篇表态;" +
+        "结果用 `GET /pages/{slug}/reviews` 拉取(支持 current / all 历史版本)。",
     },
     servers: [{ url: origin, description: "HSpace API" }],
     // 匿名可用({} 表示无需鉴权,发单页/小合集);登录用 Bearer API Key 解锁:30 天可续、更大体积/合集、每人一链、版本历史/回滚、续期
@@ -63,6 +65,56 @@ export function openapiSpec(origin: string): Record<string, unknown> {
             "422": { description: "内容被安全扫描拦截(content_blocked)", content: errContent() },
             "429": { description: "发布过于频繁(rate_limited)", content: errContent() },
             "503": { description: "服务繁忙,全局日配额熔断(service_busy)", content: errContent() },
+          },
+        },
+      },
+      "/pages/{slug}/reviews": {
+        get: {
+          operationId: "getReviews",
+          summary: "拉取审批结果与修改意见",
+          description:
+            "返回审批开关、当前版本号、整体状态、合集逐篇状态汇总与表态明细。" +
+            "`version=current`(默认)只看当前版;`version=all` 同时返回各历史版本的只读归档;" +
+            "`version=<N>` 查指定版本。鉴权:Bearer(登录)、console 会话 Cookie 或匿名 `X-Edit-Token`。",
+          parameters: [
+            { name: "slug", in: "path", required: true, schema: { type: "string" } },
+            {
+              name: "version",
+              in: "query",
+              required: false,
+              schema: { type: "string", default: "current" },
+              description: "current(默认) | all | 版本号 N",
+            },
+            { $ref: "#/components/parameters/EditToken" },
+          ],
+          responses: {
+            "200": {
+              description: "审批结果",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      slug: { type: "string" },
+                      approvalEnabled: { type: "boolean" },
+                      isCollection: { type: "boolean" },
+                      currentVersion: { type: "integer" },
+                      version: { type: "integer" },
+                      overallStatus: {
+                        type: "string",
+                        enum: ["pending", "approved", "changes_requested", "in_review", "updated_pending"],
+                      },
+                      counts: { $ref: "#/components/schemas/ReviewCounts" },
+                      docs: { type: "array", items: { $ref: "#/components/schemas/ReviewDocSummary" } },
+                      versions: { type: "array", items: { $ref: "#/components/schemas/ReviewVersionSummary" } },
+                      reviews: { type: "array", items: { $ref: "#/components/schemas/ReviewEntry" } },
+                    },
+                  },
+                },
+              },
+            },
+            "403": { description: "无权限", content: errContent() },
+            "404": { description: "页面不存在", content: errContent() },
           },
         },
       },
@@ -128,6 +180,18 @@ export function openapiSpec(origin: string): Record<string, unknown> {
                       expiresAt: { type: "string", nullable: true },
                       passwordProtected: { type: "boolean" },
                       isCollection: { type: "boolean" },
+                      approvalEnabled: { type: "boolean" },
+                      reviewSummary: {
+                        type: "object",
+                        description: "开启审批时返回当前版本的紧凑汇总",
+                        properties: {
+                          overallStatus: { type: "string" },
+                          approved: { type: "integer" },
+                          changesRequested: { type: "integer" },
+                          pending: { type: "integer" },
+                          total: { type: "integer" },
+                        },
+                      },
                     },
                   },
                 },
@@ -376,6 +440,19 @@ export function openapiSpec(origin: string): Record<string, unknown> {
               nullable: true,
               description: "有效期(秒),从现在起算。钳制在 [60, 该档上限]:匿名 7 天、登录 30 天。没有永久链接;null 或省略都取该档上限。",
             },
+            approval: {
+              type: "boolean",
+              description: "开启审批模式(默认 false):审稿人免登录在阅读页逐篇「通过 / 需修改」,结果用 GET /pages/{slug}/reviews 拉取。",
+            },
+            images: {
+              type: "object",
+              description: "图片直传会话凭据(先 POST /images/sessions 创建,再逐张上传,发布时绑定):{ sessionId, token, ids }",
+              properties: {
+                sessionId: { type: "string" },
+                token: { type: "string" },
+                ids: { type: "array", items: { type: "string" } },
+              },
+            },
           },
         },
         CollectionFile: {
@@ -401,6 +478,16 @@ export function openapiSpec(origin: string): Record<string, unknown> {
               items: { $ref: "#/components/schemas/CollectionFile" },
             },
             title: { type: "string", description: "合集标题(仅随 files 更新时用)" },
+            approval: { type: "boolean", description: "开启/关闭审批模式(不传则保持原状态;历史审批记录不会删除)" },
+            images: {
+              type: "object",
+              description: "随内容更新一起绑定新图片:{ sessionId, token, ids }",
+              properties: {
+                sessionId: { type: "string" },
+                token: { type: "string" },
+                ids: { type: "array", items: { type: "string" } },
+              },
+            },
           },
         },
         PublishResult: {
@@ -410,6 +497,8 @@ export function openapiSpec(origin: string): Record<string, unknown> {
             url: { type: "string", description: "分享链接;私密页面需配合密码访问" },
             expiresAt: { type: "string", description: "过期时间 ISO8601(所有链接都有有效期)" },
             passwordProtected: { type: "boolean" },
+            approvalEnabled: { type: "boolean" },
+            images: { type: "integer", description: "随本次发布绑定的图片数量(未传 images 时省略)" },
             docs: {
               type: "array",
               description: "合集时返回的篇目清单",
@@ -434,6 +523,61 @@ export function openapiSpec(origin: string): Record<string, unknown> {
             expires_at: { type: "integer", nullable: true },
             hits: { type: "integer" },
             protected: { type: "integer", description: "1=有密码" },
+            approval_enabled: { type: "integer", description: "1=已开启审批" },
+            approvalEnabled: { type: "boolean" },
+            reviewSummary: {
+              type: "object",
+              description: "仅开启审批的页面返回",
+              properties: {
+                overallStatus: { type: "string" },
+                approved: { type: "integer" },
+                changesRequested: { type: "integer" },
+                pending: { type: "integer" },
+                total: { type: "integer" },
+              },
+            },
+          },
+        },
+        ReviewCounts: {
+          type: "object",
+          properties: {
+            total: { type: "integer" },
+            approved: { type: "integer" },
+            changesRequested: { type: "integer" },
+            pending: { type: "integer" },
+            updatedPending: { type: "integer" },
+          },
+        },
+        ReviewEntry: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            pageVersion: { type: "integer" },
+            docIndex: { type: "integer", description: "0=单篇;1..N=合集篇目序号" },
+            docTitle: { type: "string", nullable: true },
+            grantId: { type: "string", nullable: true },
+            reviewerName: { type: "string" },
+            decision: { type: "string", enum: ["approved", "changes_requested"] },
+            comment: { type: "string", nullable: true },
+            createdAt: { type: "integer" },
+          },
+        },
+        ReviewDocSummary: {
+          type: "object",
+          properties: {
+            index: { type: "integer" },
+            title: { type: "string" },
+            status: { type: "string", enum: ["pending", "approved", "changes_requested", "updated_pending"] },
+            reviews: { type: "array", items: { $ref: "#/components/schemas/ReviewEntry" } },
+          },
+        },
+        ReviewVersionSummary: {
+          type: "object",
+          properties: {
+            version: { type: "integer" },
+            overallStatus: { type: "string" },
+            counts: { $ref: "#/components/schemas/ReviewCounts" },
+            docs: { type: "array", items: { $ref: "#/components/schemas/ReviewDocSummary" } },
           },
         },
         Error: {

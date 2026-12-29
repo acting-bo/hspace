@@ -57,6 +57,8 @@ export interface PublishResult {
   passwordProtected: boolean;
   editToken: string | null;
   docs?: { index: number; title: string }[];
+  approvalEnabled?: boolean;
+  images?: number;
 }
 
 export interface PageStats {
@@ -177,3 +179,77 @@ export const listGrants = (slug: string, auth: Auth) =>
 
 export const revokeGrant = (slug: string, id: string, auth: Auth) =>
   call<{ ok: boolean }>(`/pages/${slug}/grants/${id}`, { method: "DELETE", auth });
+
+// ── 图片直传 ──
+
+export interface ImageSession {
+  sessionId: string;
+  uploadToken: string;
+  expiresAt: string;
+  limits: { maxImages: number; maxImageBytes: number; maxTotalBytes: number };
+}
+
+export const createImageSession = (auth?: Auth): Promise<ImageSession> =>
+  call<ImageSession>("/images/sessions", { method: "POST", body: {}, auth });
+
+export async function uploadImage(
+  sessionId: string,
+  uploadToken: string,
+  mime: string,
+  bytes: Uint8Array,
+  idempotencyKey?: string,
+): Promise<{ id: string; mime: string; sizeBytes: number }> {
+  const headers: Record<string, string> = {
+    "Content-Type": mime,
+    Authorization: `Bearer ${uploadToken}`,
+  };
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  const res = await fetch(`${apiBase()}/images/sessions/${encodeURIComponent(sessionId)}/upload`, {
+    method: "POST",
+    headers,
+    body: bytes as unknown as BodyInit,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new ApiError(res.status, typeof data.error === "string" ? data.error : "");
+  return data as { id: string; mime: string; sizeBytes: number };
+}
+
+// ── 审批结果 ──
+
+export interface ReviewEntry {
+  id: string;
+  pageVersion: number;
+  docIndex: number;
+  docTitle: string | null;
+  grantId: string | null;
+  reviewerName: string;
+  decision: "approved" | "changes_requested";
+  comment: string | null;
+  createdAt: number;
+}
+
+export interface ReviewDocSummary {
+  index: number;
+  title: string;
+  status: "pending" | "approved" | "changes_requested" | "updated_pending";
+  reviews: ReviewEntry[];
+}
+
+export interface ReviewVersionSummary {
+  version: number;
+  overallStatus: "pending" | "approved" | "changes_requested" | "in_review" | "updated_pending";
+  counts: { total: number; approved: number; changesRequested: number; pending: number; updatedPending: number };
+  docs: ReviewDocSummary[];
+}
+
+export interface ReviewsResult extends ReviewVersionSummary {
+  slug: string;
+  approvalEnabled: boolean;
+  isCollection: boolean;
+  currentVersion: number;
+  versions: ReviewVersionSummary[];
+  reviews: ReviewEntry[];
+}
+
+export const getReviews = (slug: string, version: "current" | "all" | number, auth: Auth) =>
+  call<ReviewsResult>(`/pages/${slug}/reviews?version=${version}`, { auth });

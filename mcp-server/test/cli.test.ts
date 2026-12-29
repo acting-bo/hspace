@@ -80,7 +80,9 @@ describe("collectDocs", () => {
 
   it("单文件", () => {
     writeFileSync(join(dir, "a.md"), "# A");
-    expect(collectDocs(join(dir, "a.md"))).toEqual([{ name: "a.md", content: "# A", format: "markdown" }]);
+    expect(collectDocs(join(dir, "a.md"))).toEqual([
+      { name: "a.md", content: "# A", format: "markdown", sourceDir: dir },
+    ]);
   });
   it("目录:按名排序、只收 md/html、不递归", () => {
     writeFileSync(join(dir, "2-b.html"), "<p>B</p>");
@@ -101,6 +103,7 @@ describe("collectDocs", () => {
     expect(collectDocs("-", undefined, () => "# 从管道来")).toEqual([
       { name: "stdin.md", content: "# 从管道来", format: "markdown" },
     ]);
+    expect(collectDocs("-", undefined, () => "# 从管道来", dir)[0].sourceDir).toBe(dir);
     expect(() => collectDocs("-", undefined, () => "   ")).toThrow(/stdin/);
   });
 });
@@ -115,6 +118,11 @@ describe("产品级不变量", () => {
     expect(expiryFromDays(3)).toBe(3 * 86400);
     expect(expiryFromDays(999)).toBe(30 * 86400);
     expect(expiryFromDays(-5)).toBe(86400);
+  });
+  it("--approval 只开启不关闭:默认请求体不带 approval", () => {
+    const docs = [{ name: "a.md", content: "# x", format: "markdown" as const }];
+    expect("approval" in publishBody(docs).body).toBe(false);
+    expect(publishBody(docs, { approval: true }).body.approval).toBe(true);
   });
   it("发布一律带自动生成的 4 位密码,调用方给不了密码(结构上做不到)", () => {
     const docs = [{ name: "a.md", content: "# x", format: "markdown" as const }];

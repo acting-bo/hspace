@@ -53,6 +53,22 @@
         "title": "HSpace: Publish as collection"
       },
       {
+        "command": "hspace.publishWithApproval",
+        "title": "HSpace: Publish current file (approval mode)"
+      },
+      {
+        "command": "hspace.publishFolderWithApproval",
+        "title": "HSpace: Publish as collection (approval mode)"
+      },
+      {
+        "command": "hspace.toggleApproval",
+        "title": "HSpace: Turn approval mode on/off"
+      },
+      {
+        "command": "hspace.viewReviews",
+        "title": "HSpace: View reviews"
+      },
+      {
         "command": "hspace.signIn",
         "title": "HSpace: Sign in with GitHub"
       },
@@ -125,6 +141,16 @@
           "command": "hspace.publishFolder",
           "when": "explorerResourceIsFolder || resourceExtname == .html || resourceExtname == .htm || resourceExtname == .md || resourceExtname == .markdown",
           "group": "7_modification"
+        },
+        {
+          "command": "hspace.publishWithApproval",
+          "when": "resourceExtname == .html || resourceExtname == .htm || resourceExtname == .md || resourceExtname == .markdown",
+          "group": "7_modification"
+        },
+        {
+          "command": "hspace.publishFolderWithApproval",
+          "when": "explorerResourceIsFolder || resourceExtname == .html || resourceExtname == .htm || resourceExtname == .md || resourceExtname == .markdown",
+          "group": "7_modification"
         }
       ],
       "view/title": [
@@ -152,6 +178,16 @@
         },
         {
           "command": "hspace.manageGrants",
+          "when": "view == hspace.recent && viewItem == hspacePage",
+          "group": "1_actions"
+        },
+        {
+          "command": "hspace.viewReviews",
+          "when": "view == hspace.recent && viewItem == hspacePage",
+          "group": "1_actions"
+        },
+        {
+          "command": "hspace.toggleApproval",
           "when": "view == hspace.recent && viewItem == hspacePage",
           "group": "1_actions"
         },

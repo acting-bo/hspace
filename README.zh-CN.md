@@ -31,9 +31,11 @@ Notion 分享链接、HackMD、Gist 都在**公开链接**这条路上竞争:粘
 
 - ✅ **Markdown 阅读页**:存原文、边缘渲染——标题锚点 + 左栏目录、代码高亮与一键复制、图片灯箱、亮暗主题、字号/宽度偏好
 - ✅ **文档合集**:一批 md/html(可混排)打包成一个链接 + 密码 + 目录页,篇间导航
+- ✅ **图片直传**:稿里引用的本地图片随发布上传,和文档共用同一把密码/有效期/访问人撤销门禁(`/images/<id>`);支持 PNG/JPEG/WebP/GIF,匿名单图 1 MiB & 单次 10 张,登录单图 5 MiB & 单次 100 张
+- ✅ **审批模式(MVP)**:发布时加 `approval: true` / `--approval`,阅读页底部即可逐篇「通过 / 需修改」,审稿人免注册(每人一链自动带名,公共密码链必填称呼);合集目录/侧栏/胶囊同步亮状态,管理页 `/console` + `hspace reviews` + MCP `get_reviews` 拉回意见,改稿升版后旧记录归档、当前版自动切回「已更新待复审」
 - ✅ **VS Code / Cursor 插件**:一键发布 `.md` / `.html`,自动 4 位密码,链接+密码复制即走,并带发布后的完整管理面板
-- ✅ **MCP server**:在 Claude / Cursor 对话里直接发布(单篇 + 合集)
-- ✅ **CLI**(`npm i -g hspace-mcp` → `hspace publish report.md`):在任何终端把稿递出去,发完之后也在终端管(`stats`、`grant`、`revoke`、`update`、`renew`、`versions`、`rm`)。零安装形式是 `npx --package=hspace-mcp hspace publish …`——`--package` 不能省,npm 上那个叫 `hspace` 的包是别人的
+- ✅ **MCP server**:在 Claude / Cursor 对话里直接发布(单篇 + 合集),用 `get_reviews` 拉审批意见,再用 `update` 改稿升版复审
+- ✅ **CLI**(`npm i -g hspace-mcp` → `hspace publish report.md`):在任何终端把稿递出去,发完之后也在终端管(`stats`、`grant`、`revoke`、`update`、`renew`、`versions`、`reviews`、`rm`;发布可加 `--approval`)。零安装形式是 `npx --package=hspace-mcp hspace publish …`——`--package` 不能省,npm 上那个叫 `hspace` 的包是别人的
 - ✅ **Claude Code 插件**:`/plugin marketplace add agentx1boss/hspace` → `/plugin install hspace@hspace` → `/share`(自带 MCP 配置,零手工接线)
 - ✅ **访问回执**:每个链接的累计打开次数(`GET /pages/:slug/stats`);用了「每人一链」还能看到是谁看的
 - ✅ **每人一链**:同一链接给每人独立密码,按人统计,单独撤销不影响他人(`/pages/:slug/grants`)

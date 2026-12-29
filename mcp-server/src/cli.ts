@@ -15,7 +15,7 @@
 //   3. 匿名的 editToken 记在本机(store.ts),否则终端用户发完就再也管不了那一页。
 
 import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import {
@@ -37,8 +37,10 @@ import {
   randomPin,
   restoreVersion,
   revokeGrant,
+  getReviews,
 } from "./api.js";
 import * as store from "./store.js";
+import { ImagesError, prepareDocsWithImages, type AttachedImages } from "./images.js";
 
 // 版本从 package.json 读,避免和发版号漂移(dist/cli.js → ../package.json)
 const VERSION: string = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
@@ -51,7 +53,7 @@ export interface ParsedArgs {
   flags: Record<string, string | true>;
 }
 
-const VALUE_FLAGS = new Set(["expires", "title", "label", "as"]);
+const VALUE_FLAGS = new Set(["expires", "title", "label", "as", "base-dir"]);
 
 /** 极简解析:`--flag`(布尔)/ `--flag value`(在 VALUE_FLAGS 里)/ `--flag=value` */
 export function parseArgs(argv: string[]): ParsedArgs {
@@ -92,6 +94,8 @@ export interface Doc {
   name: string;
   content: string;
   format: DocFormat;
+  /** 解析相对图片路径的基准目录（源文件所在目录；stdin 用 --base-dir 显式给出） */
+  sourceDir?: string;
 }
 
 const MD_EXT = new Set([".md", ".markdown"]);
@@ -133,11 +137,18 @@ export function contentBody(docs: Doc[], title?: string): Record<string, unknown
 }
 
 /** 目标(文件 / 目录 / `-`)→ 文档列表。目录不递归:一份稿就是一层里的那几篇 */
-export function collectDocs(target: string, as?: string, readStdin: () => string = readAllStdin): Doc[] {
+export function collectDocs(
+  target: string,
+  as?: string,
+  readStdin: () => string = readAllStdin,
+  baseDir?: string,
+): Doc[] {
   if (target === "-") {
     const content = readStdin();
     if (!content.trim()) throw new UserError("stdin 是空的");
-    return [{ name: "stdin.md", content, format: formatFromContent(content, as) }];
+    const doc: Doc = { name: "stdin.md", content, format: formatFromContent(content, as) };
+    if (baseDir) doc.sourceDir = resolve(baseDir);
+    return [doc];
   }
   const st = statSync(target, { throwIfNoEntry: false });
   if (!st) throw new UserError(`找不到:${target}`);
@@ -150,9 +161,15 @@ export function collectDocs(target: string, as?: string, readStdin: () => string
       name: n,
       content: readFileSync(join(target, n), "utf8"),
       format: formatFromName(n, as),
+      sourceDir: resolve(target),
     }));
   }
-  return [{ name: basename(target), content: readFileSync(target, "utf8"), format: formatFromName(target, as) }];
+  return [{
+    name: basename(target),
+    content: readFileSync(target, "utf8"),
+    format: formatFromName(target, as),
+    sourceDir: dirname(resolve(target)),
+  }];
 }
 
 function readAllStdin(): string {
@@ -226,7 +243,7 @@ function requireLogin(): Auth {
  * 组发布请求体。**密码在这里生成,且只在这里** —— 调用方给不了密码,
  * 所以「密码不进 argv」不是靠自觉,是结构上做不到(有测试守着)。
  */
-export function publishBody(docs: Doc[], opts: { title?: string; expiresDays?: number } = {}): {
+export function publishBody(docs: Doc[], opts: { title?: string; expiresDays?: number; approval?: boolean } = {}): {
   body: Record<string, unknown>;
   password: string;
 } {
@@ -235,19 +252,29 @@ export function publishBody(docs: Doc[], opts: { title?: string; expiresDays?: n
   body.password = password;
   const exp = expiryFromDays(opts.expiresDays);
   if (exp !== undefined) body.expiresIn = exp;
+  if (opts.approval) body.approval = true;
   return { body, password };
 }
 
 async function cmdPublish(a: ParsedArgs): Promise<void> {
   const target = a.positional[0];
   if (!target) throw new UserError("用法:hspace publish <文件|目录|->");
-  const docs = collectDocs(target, typeof a.flags.as === "string" ? a.flags.as : undefined);
-  const { body, password } = publishBody(docs, {
+  const docs = collectDocs(
+    target,
+    typeof a.flags.as === "string" ? a.flags.as : undefined,
+    readAllStdin,
+    typeof a.flags["base-dir"] === "string" ? a.flags["base-dir"] : undefined,
+  );
+  const apiKey = store.apiKey();
+  const prepared = await prepareDocsWithImages(docs, { apiKey });
+  const { body, password } = publishBody(prepared.docs, {
     title: typeof a.flags.title === "string" ? a.flags.title : undefined,
     expiresDays: a.flags.expires ? Number(a.flags.expires) : undefined,
+    approval: !!a.flags.approval,
   });
+  if (prepared.images) body.images = prepared.images;
 
-  const r = await publish(body, { apiKey: store.apiKey() });
+  const r = await publish(body, { apiKey });
   // 先报结果再落盘:页面已经在线上了,存本机失败绝不能把「链接 + 密码」吞掉。
   reportPublish(r, password, !!a.flags.json);
   try {
@@ -280,10 +307,18 @@ async function cmdPublish(a: ParsedArgs): Promise<void> {
 async function cmdUpdate(a: ParsedArgs): Promise<void> {
   const [slug, target] = a.positional;
   if (!slug || !target) throw new UserError("用法:hspace update <slug> <文件|目录|->");
-  const docs = collectDocs(target, typeof a.flags.as === "string" ? a.flags.as : undefined);
+  const docs = collectDocs(
+    target,
+    typeof a.flags.as === "string" ? a.flags.as : undefined,
+    readAllStdin,
+    typeof a.flags["base-dir"] === "string" ? a.flags["base-dir"] : undefined,
+  );
+  const auth = authFor(slug);
+  const prepared = await prepareDocsWithImages(docs, { apiKey: auth.apiKey });
   // update 只换内容,不碰密码与有效期(改密码走 hspace passwd、续期走 hspace renew)
-  const body = contentBody(docs, typeof a.flags.title === "string" ? a.flags.title : undefined);
-  const r = await patchPage(slug, body, authFor(slug));
+  const body = contentBody(prepared.docs, typeof a.flags.title === "string" ? a.flags.title : undefined);
+  if (prepared.images) body.images = prepared.images;
+  const r = await patchPage(slug, body, auth);
   if (a.flags.json) return out(JSON.stringify(r, null, 2));
   const rec = store.recall(slug);
   out(`已更新 ${rec?.url ?? slug}${r.version ? `(第 ${r.version} 版)` : ""} —— 链接不变,读者刷新即见新内容。`);
@@ -311,6 +346,55 @@ async function cmdStats(a: ParsedArgs): Promise<void> {
   out(`打开 ${s.hits} 次 · ${s.isCollection ? "合集" : "单篇"} · 发布于 ${date(s.createdAt)} · 有效期至 ${isoDate(s.expiresAt)}`);
   if (!s.passwordProtected) out("⚠️ 这一页没有密码,任何拿到链接的人都能看。");
   out("想知道「谁」看的:hspace grant <slug> --label 张三(每人一链,需登录)");
+}
+
+const REVIEW_STATUS: Record<string, string> = {
+  pending: "待审",
+  approved: "已通过",
+  changes_requested: "需修改",
+  updated_pending: "已更新待复审",
+  in_review: "审批中",
+};
+
+function reviewStatus(s: string): string {
+  return REVIEW_STATUS[s] ?? s;
+}
+
+function fmtTime(epoch: number): string {
+  return new Date(epoch * 1000).toISOString().replace("T", " ").slice(0, 16);
+}
+
+async function cmdReviews(a: ParsedArgs): Promise<void> {
+  const slug = a.positional[0];
+  if (!slug) throw new UserError("用法:hspace reviews <slug> [--all] [--json]");
+  const r = await getReviews(slug, a.flags.all ? "all" : "current", authFor(slug));
+  if (a.flags.json) return out(JSON.stringify(r, null, 2));
+
+  out(`${slug} · v${r.currentVersion} · ${r.isCollection ? "合集" : "单篇"}`);
+  if (!r.approvalEnabled) out("（未开启审批模式——可用 API PATCH approval:true 开启）");
+  const c = r.counts;
+  out(`审批状态：${reviewStatus(r.overallStatus)} · 已通过 ${c.approved}/${c.total} · 需修改 ${c.changesRequested} · 待审 ${c.pending + c.updatedPending}`);
+
+  const printVersion = (v: typeof r) => {
+    for (const doc of v.docs) {
+      const title = v.isCollection ? `#${doc.index} ${doc.title}` : doc.title;
+      out(`  ${title}  [${reviewStatus(doc.status)}]`);
+      for (const entry of doc.reviews) {
+        out(`    ${entry.reviewerName} · ${reviewStatus(entry.decision === "approved" ? "approved" : "changes_requested")} · ${fmtTime(entry.createdAt)}`);
+        if (entry.comment) out(`      ${entry.comment.split("\n").join("\n      ")}`);
+      }
+    }
+  };
+
+  if (a.flags.all) {
+    for (const v of r.versions) {
+      out("");
+      out(`—— v${v.version}${v.version === r.currentVersion ? "（当前版）" : "（历史归档，只读）"}：${reviewStatus(v.overallStatus)} ——`);
+      printVersion({ ...r, ...v });
+    }
+  } else {
+    printVersion(r);
+  }
 }
 
 async function cmdLs(a: ParsedArgs): Promise<void> {
@@ -433,6 +517,7 @@ const HELP = `hspace —— 从终端把一份稿递出去(链接 + 密码,只�
 
 发布与迭代
   hspace publish <文件|目录|->     发布;目录里的多篇自动成合集,- 从 stdin 读
+                                  --approval 开启「审批模式」(审稿人免登录一键表态)
   hspace update <slug> <文件|目录> 换内容,**链接不变**,旧版可回滚
   hspace passwd <slug>             改密码(新密码从 stdin 读,留空则自动生成)
 
@@ -444,6 +529,7 @@ const HELP = `hspace —— 从终端把一份稿递出去(链接 + 密码,只�
   hspace revoke <slug> <id>        踢掉某个访问人(即时生效,不动其他人)
   hspace renew <slug>              续期(需登录;每期最长 30 天)
   hspace versions|restore <slug>   版本历史 / 回滚(需登录)
+  hspace reviews <slug> [--all]    拉取审批结果与修改意见(--all 含历史版本)
   hspace rm <slug>                 删除,链接立即失效
 
 账户
@@ -455,6 +541,8 @@ const HELP = `hspace —— 从终端把一份稿递出去(链接 + 密码,只�
   --expires <天>   有效期(1–30;省略用默认:匿名 7 天、登录 30 天)
   --title <标题>   合集标题
   --as md|html     覆盖格式判断(stdin 或后缀不常规时用)
+  --base-dir <目录> stdin 含本地图片时的基准目录(文件/目录发布自动用源文件目录)
+  --approval       发布时开启审批模式
 
 环境变量
   HSPACE_API_KEY   登录凭据(优先于 hspace login 保存的)
@@ -483,6 +571,7 @@ const COMMANDS: Record<string, (a: ParsedArgs) => void | Promise<void>> = {
   delete: cmdRm,
   versions: cmdVersions,
   restore: cmdRestore,
+  reviews: cmdReviews,
   login: cmdLogin,
   logout: cmdLogout,
   whoami: cmdWhoami,
@@ -520,7 +609,7 @@ if (isEntrypoint()) {
 }
 
 function reportFailure(e: unknown): void {
-  if (e instanceof UserError || e instanceof ConfigError || e instanceof store.StateCorruptError) {
+  if (e instanceof UserError || e instanceof ConfigError || e instanceof ImagesError || e instanceof store.StateCorruptError) {
     process.stderr.write(`${e.message}\n`);
   } else if (e instanceof ApiError) {
     process.stderr.write(`${explain(e)}\n`);
@@ -548,6 +637,20 @@ function explain(e: ApiError): string {
     service_busy: "服务繁忙(全局日配额熔断),稍后再试。",
     invalid_api_key: "API key 无效:重新 hspace login。",
     unauthorized: "需要登录:hspace login。",
+    image_too_large: "图片超过单图大小上限(匿名 1 MB;登录 5 MB),压缩后再试。",
+    invalid_image_type: "不是受支持的图片格式(只收 PNG/JPEG/WebP/GIF,不收 SVG)。",
+    too_many_images: "图片张数超过上限(匿名 10 张;登录 100 张)。",
+    image_total_too_large: "图片总大小超过本次上传上限。",
+    session_expired: "上传会话已过期,请重新发布。",
+    session_consumed: "上传会话已被使用过,请重新发布。",
+    session_not_found: "上传会话不存在,请重新发布。",
+    invalid_upload_token: "上传会话凭据无效,请重新发布。",
+    session_owner_mismatch: "上传会话与登录身份不匹配。",
+    invalid_image: "引用了不属于本次上传会话的图片。",
+    unknown_image_ref: "文档里引用了未随本次上传的站内图片。",
+    invalid_images: "图片上传参数不完整。",
+    images_require_content: "更新图片时必须同时提交内容。",
+    upload_failed: "图片上传失败,请重试。",
   };
   return map[e.code] ?? `请求失败:${e.message}`;
 }

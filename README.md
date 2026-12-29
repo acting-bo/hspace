@@ -31,9 +31,11 @@ Full stack is MIT — you can read exactly what it does, or run it on your own C
 
 - ✅ **Markdown reading page**: edge-rendered from the stored source — heading anchors + TOC rail, code highlighting with copy, image lightbox, light/dark, font-size/width prefs
 - ✅ **Collections**: a folder of md/html becomes one link + password + index page, with cross-doc nav (mixed md/HTML is fine)
+- ✅ **Image uploads**: local images referenced by your draft are uploaded and served behind the same password/expiry/revocation gate (`/images/<id>`); PNG/JPEG/WebP/GIF, 1 MiB/img & 10 imgs per anonymous publish, 5 MiB/img & 100 imgs signed in
+- ✅ **Approval mode (MVP)**: `approval: true` / `--approval` adds per-doc **Approve / Request changes** on reading pages — reviewers need no account (per-recipient links auto-name them; shared links require a name), collection TOC/sidebar/capsule show live status, Console + `hspace reviews` + MCP `get_reviews` pull the results, and a content update archives old reviews and flips the current version to "awaiting re-review"
 - ✅ **VS Code / Cursor extension**: one-click publish `.md` / `.html`, auto 4-digit password, link+password copied, plus the full post-publish panel
-- ✅ **MCP server**: publish right inside Claude / Cursor conversations (single + collection)
-- ✅ **CLI** (`npm i -g hspace-mcp` → `hspace publish report.md`): ship a draft from any terminal — and manage it there too (`stats`, `grant`, `revoke`, `update`, `renew`, `versions`, `rm`). Zero-install form is `npx --package=hspace-mcp hspace publish …` — keep the `--package`, the bare `hspace` package on npm belongs to someone else
+- ✅ **MCP server**: publish right inside Claude / Cursor conversations (single + collection), pull approval feedback with `get_reviews`, and ship the revision with `update`
+- ✅ **CLI** (`npm i -g hspace-mcp` → `hspace publish report.md`): ship a draft from any terminal — and manage it there too (`stats`, `grant`, `revoke`, `update`, `renew`, `versions`, `reviews`, `rm`; add `--approval` when publishing). Zero-install form is `npx --package=hspace-mcp hspace publish …` — keep the `--package`, the bare `hspace` package on npm belongs to someone else
 - ✅ **Claude Code plugin**: `/plugin marketplace add agentx1boss/hspace` → `/plugin install hspace@hspace` → `/share` (bundles the MCP server)
 - ✅ **Read receipts**: open counts per link (`GET /pages/:slug/stats`); per-person counts once you use per-recipient links
 - ✅ **Per-recipient links**: one link, a separate password per person, per-person stats, revoke one without affecting others (`/pages/:slug/grants`)

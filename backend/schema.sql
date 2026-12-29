@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS pages (
   hits             INTEGER NOT NULL DEFAULT 0,
   status           TEXT NOT NULL DEFAULT 'active', -- active | deleted | blocked
   version          INTEGER NOT NULL DEFAULT 1,     -- 当前内容版本号
-  updated_at       INTEGER                         -- 最近更新 epoch 秒；初始 = created_at
+  updated_at       INTEGER,                        -- 最近更新 epoch 秒；初始 = created_at
+  approval_enabled INTEGER NOT NULL DEFAULT 0      -- 审批模式开关；0=关
 );
 
 CREATE INDEX IF NOT EXISTS idx_pages_owner   ON pages(owner_id);
@@ -97,3 +98,60 @@ CREATE TABLE IF NOT EXISTS saves (
   PRIMARY KEY (owner_id, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_saves_owner ON saves(owner_id);
+
+-- 图片直传：短期上传会话（绑定登录身份或服务端生成的高熵凭据）
+CREATE TABLE IF NOT EXISTS upload_sessions (
+  id              TEXT PRIMARY KEY,
+  token_hash      TEXT NOT NULL,     -- 会话凭据 SHA-256（base64）
+  owner_id        TEXT,              -- 登录用户 id；匿名为 NULL
+  max_images      INTEGER NOT NULL,
+  max_image_bytes INTEGER NOT NULL,
+  max_total_bytes INTEGER NOT NULL,
+  used_images     INTEGER NOT NULL DEFAULT 0,
+  used_bytes      INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  consumed_at     INTEGER           -- 发布时原子消费；非空即不可重放
+);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_expires ON upload_sessions(expires_at);
+
+-- 图片对象：staged（刚上传，未挂到文档）→ attached（随文档访问）→ deleted
+CREATE TABLE IF NOT EXISTS images (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  client_key  TEXT,                 -- 幂等键（同一会话内可选）
+  owner_id    TEXT,
+  slug        TEXT,                 -- 挂载后的文档 slug
+  mime        TEXT NOT NULL,        -- 服务端按魔数校验后的真实类型
+  size_bytes  INTEGER NOT NULL,
+  object_key  TEXT NOT NULL,        -- R2 key（images/<id>），不暴露公共 URL
+  status      TEXT NOT NULL DEFAULT 'staged',
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_images_session_client ON images(session_id, client_key);
+CREATE INDEX IF NOT EXISTS idx_images_slug ON images(slug);
+
+-- 版本 → 图片引用：旧版本仍引用的图片不能被清理
+CREATE TABLE IF NOT EXISTS page_images (
+  slug         TEXT NOT NULL,
+  page_version INTEGER NOT NULL,
+  image_id     TEXT NOT NULL,
+  PRIMARY KEY (slug, page_version, image_id)
+);
+CREATE INDEX IF NOT EXISTS idx_page_images_image ON page_images(image_id);
+
+-- 审批表态（append-only，按审稿人最新一条聚合状态）
+CREATE TABLE IF NOT EXISTS reviews (
+  id            TEXT PRIMARY KEY,
+  slug          TEXT NOT NULL,
+  page_version  INTEGER NOT NULL,
+  doc_index     INTEGER NOT NULL DEFAULT 0,  -- 0=单篇；1..N=合集篇目序号
+  doc_title     TEXT,
+  grant_id      TEXT,                        -- 每人一链时非空；公共链为 NULL
+  reviewer_name TEXT NOT NULL,
+  decision      TEXT NOT NULL,               -- 'approved' | 'changes_requested'
+  comment       TEXT,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_slug_ver ON reviews(slug, page_version, doc_index);

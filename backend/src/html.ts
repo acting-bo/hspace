@@ -1,6 +1,7 @@
 // 内嵌页面模板：密码页 / Markdown 阅读页 / 合集目录页 / 锁定页 / 404
 
 import type { TocItem } from "./render";
+import { reviewStatusLabel } from "./reviews";
 
 // 站点 favicon(32px PNG 内联,所有模板共用)
 export const FAVICON_LINK = '<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAByklEQVR4AexWvU4CQRCevcJYWKiFBQIac4mNUFCZQOIRa30BY0KIlS+hFL6CFYkk8gRqayCRwooCCpuLUf5ipQ2Vhjt3Vvay7t0eF+MFQm7Dx87Mfjvz5QMuaDDlFQmYTQficd1YT+i1WEK3Y0n93O9r4vACcL36eDpgEajZAAbgsuEMh2AoA8U5PDykXBSPYVC4BGBT+fKvIeIhHSimGFsa/AiHYMslINi1/2NFAiIH5tuB10LuoFPItShsihbm8u/H14HMygJwdAs5QwY/E/f9tcU9xitmjwjADR2YosBXCvN+MbuNCYdSwMnWElxmVh3YwJ6O+IR0IJ7z+GJn2WBci1T5EHG3LO1QzJUCmh+fIi+02FfA7v0bnDbfGah9eRn8TNzLz8MS4xFy7KV6NPq6E+tKAZyETiASlUZdBtZllF+GwHhXD1X6UaDd7XGvNuab149P45xtEwUw1h/fNiqN22SlkaYgFGnM5VahCpCHeeWRgMiB2XNAs6AO8iJQkkuY0weOizvomL7/ovGeCJcDvZ5ZB2EgDlE17XfNPOciT7MhLzYPErsE4CUcOOiaBMGGYFEBzkUeE6/gqcqeAlTkMOrzL2CSa98AAAD//6djUEEAAAAGSURBVAMASMzLQVmiCxsAAAAASUVORK5CYII=">';
@@ -29,11 +30,42 @@ function esc(s: string): string {
 export interface NavDoc {
   index: number;
   title: string;
+  /** 审批状态（开启审批时由 servePage 填入） */
+  status?: string;
 }
 export interface CollectionNav {
   collectionTitle: string;
   docs: NavDoc[];
   current: number; // 1-based
+}
+
+export interface ReviewPageData {
+  version: number;
+  docIndex: number;
+  status: string;
+  overallStatus: string;
+  approved: number;
+  total: number;
+  changesRequested: number;
+  pending: number;
+  reviewer: { mode: "grant"; name: string } | { mode: "input" };
+  entries: { name: string; decision: string; comment: string | null; at: number }[];
+  reviewed?: string | null;
+  isCollection: boolean;
+}
+
+export interface HtmlReviewConfig {
+  version: number;
+  docIndex: number;
+  status: string;
+  overallStatus: string;
+  approved: number;
+  total: number;
+  changesRequested: number;
+  pending: number;
+  reviewer: { mode: "grant"; name: string } | { mode: "input" };
+  entries: { name: string; decision: string; comment: string | null; at: number }[];
+  isCollection: boolean;
 }
 
 /** 品牌标记(白 H + 橙,置于墨色圆角砖上) */
@@ -247,9 +279,38 @@ const BASE_CSS = `
     .hljs-title,.hljs-name{color:#6c9eff}
     .hljs-attribute,.hljs-variable,.hljs-deletion{color:#e0955f}
   }
+  /* 审批状态与表态区 */
+  .st{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:#b9b9c0;vertical-align:middle}
+  .st.approved{background:#2e9e5b}
+  .st.changes_requested{background:#d9534f}
+  .st.updated_pending{background:#3b82f6}
+  .st.in_review{background:#d99b00}
+  .review{margin:44px 0 0;padding:20px 22px;border:1px solid var(--border);border-radius:14px;background:var(--soft)}
+  .rv-hd{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;justify-content:space-between}
+  .rv-t{font-weight:700;font-size:15px}
+  .rv-meta{color:var(--muted);font-size:13px}
+  .rv-ok{margin:12px 0 0;padding:9px 12px;border-radius:9px;background:rgba(46,158,91,.14);color:#217a45;font-size:14px}
+  @media(prefers-color-scheme:dark){.rv-ok{color:#7ec699}}
+  .rv-list{list-style:none;padding:0;margin:14px 0 0;display:flex;flex-direction:column;gap:8px}
+  .rv-list li{font-size:13.5px;line-height:1.55;margin:0;padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:9px}
+  .rv-cmt{margin-top:3px;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+  .rv-form{margin-top:16px;display:flex;flex-direction:column;gap:9px}
+  .rv-lb{font-size:13px;font-weight:600;color:var(--muted);display:flex;flex-direction:column;gap:5px}
+  .rv-in,.rv-form textarea{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);font:inherit;font-size:14.5px}
+  .rv-form textarea{min-height:86px;resize:vertical}
+  .rv-in:focus,.rv-form textarea:focus{outline:none;border-color:var(--accent)}
+  .rv-id{font-size:13.5px;color:var(--fg)}
+  .rv-acts{display:flex;gap:10px;margin-top:2px}
+  .rv-btn{flex:1;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:inherit;font-weight:650;font-size:14.5px;cursor:pointer}
+  .rv-btn.ok{background:#2e9e5b;border-color:#2e9e5b;color:#fff}
+  .rv-btn.no{background:#d9534f;border-color:#d9534f;color:#fff}
+  .rv-btn:disabled{opacity:.6;cursor:default}
+  .rv-err{color:#d9534f;font-size:13px}
+  .side a .st{margin-right:7px}
+  .row .st{margin-right:4px}
   /* 打印 */
   @media print{
-    .progress,#hspace-nav-host,footer,.crumb,.pn,.side{display:none!important}
+    .progress,#hspace-nav-host,footer,.crumb,.pn,.side,.review{display:none!important}
     .wrap{padding:0!important}
     main{max-width:none;padding:0}
     pre,code{white-space:pre-wrap;word-break:break-word}
@@ -264,7 +325,9 @@ function sidebar(o: { nav?: CollectionNav; toc: TocItem[]; prefs: boolean }): st
       nav.docs
         .map(
           (d) =>
-            `<li><a class="${d.index === nav.current ? "on" : ""}" href="/${d.index}"><span class="n">${d.index}</span><span>${esc(d.title)}</span></a></li>`,
+            `<li><a class="${d.index === nav.current ? "on" : ""}" href="/${d.index}"><span class="n">${d.index}</span>` +
+            (d.status ? `<span class="st ${d.status}" title="${esc(reviewStatusLabel(d.status))}" aria-label="${esc(reviewStatusLabel(d.status))}"></span>` : "") +
+            `<span>${esc(d.title)}</span></a></li>`,
         )
         .join("") +
       `</ol>`
@@ -288,13 +351,67 @@ function prevNext(nav: CollectionNav): string {
   const next = nav.docs.find(d => d.index === nav.current + 1);
   if (!prev && !next) return "";
   const left = prev
-    ? `<a href="/${prev.index}"><div class="dir">← 上一篇</div><div class="t">${esc(prev.title)}</div></a>`
+    ? `<a href="/${prev.index}"><div class="dir">← 上一篇</div><div class="t">${prev.status ? `<span class="st ${prev.status}"></span>` : ""}${esc(prev.title)}</div></a>`
     : `<span style="flex:1"></span>`;
   const right = next
-    ? `<a class="next" href="/${next.index}"><div class="dir">下一篇 →</div><div class="t">${esc(next.title)}</div></a>`
+    ? `<a class="next" href="/${next.index}"><div class="dir">下一篇 →</div><div class="t">${next.status ? `<span class="st ${next.status}"></span>` : ""}${esc(next.title)}</div></a>`
     : `<span style="flex:1"></span>`;
   return `<nav class="pn">${left}${right}</nav>`;
 }
+
+function fmtReviewTime(epoch: number): string {
+  return new Date(epoch * 1000).toISOString().slice(0, 16).replace("T", " ");
+}
+
+/** Markdown 阅读页底部的审批表态区（自包含内联样式；提交走同源原生表单 POST /__review） */
+function reviewBlock(rv: ReviewPageData): string {
+  const summary = rv.isCollection
+    ? `已通过 ${rv.approved}/${rv.total} · 需修改 ${rv.changesRequested} · 待审 ${rv.pending}`
+    : `当前版本 v${rv.version}`;
+  const reviewed = rv.reviewed === "approved" || rv.reviewed === "changes_requested"
+    ? `<div class="rv-ok" role="status">已提交：${reviewStatusLabel(rv.reviewed)}。${rv.isCollection ? "可以继续翻到下一篇审阅。" : ""}</div>`
+    : "";
+  const entries = rv.entries.length > 0
+    ? `<ul class="rv-list">` + rv.entries.map((e) => (
+        `<li><span class="st ${e.decision}" aria-hidden="true"></span><b>${esc(e.name)}</b> · ${esc(reviewStatusLabel(e.decision))} · ${fmtReviewTime(e.at)}` +
+        (e.comment ? `<div class="rv-cmt">${esc(e.comment)}</div>` : "") +
+        `</li>`
+      )).join("") + `</ul>`
+    : "";
+  const identity = rv.reviewer.mode === "grant"
+    ? `<div class="rv-id">以「${esc(rv.reviewer.name)}」身份表态</div>`
+    : `<label class="rv-lb" for="rv-name">你的称呼（必填）<input class="rv-in" id="rv-name" name="reviewer" maxlength="50" required placeholder="例如：张三 / 设计评审" autocomplete="off"></label>`;
+  return `<section class="review" id="review" aria-label="审批表态">
+  <div class="rv-hd">
+    <div class="rv-t">审批 · v${rv.version} · <span class="rv-st"><span class="st ${rv.status}"></span> ${esc(reviewStatusLabel(rv.status))}</span></div>
+    <div class="rv-meta">${esc(summary)}</div>
+  </div>
+  ${reviewed}
+  ${entries}
+  <form class="rv-form" id="review-form" method="POST" action="/__review">
+    <input type="hidden" name="doc" value="${rv.docIndex}">
+    ${identity}
+    <label class="rv-lb" for="rv-comment">意见 / 修改建议</label>
+    <textarea id="rv-comment" name="comment" maxlength="2000" rows="3" placeholder="「需修改」时请写清楚哪里要改（必填）；「通过」可留空"></textarea>
+    <div class="rv-err" id="rv-err" role="alert" hidden></div>
+    <div class="rv-acts">
+      <button type="submit" name="decision" value="approved" class="rv-btn ok">通过</button>
+      <button type="submit" name="decision" value="changes_requested" class="rv-btn no">需修改</button>
+    </div>
+  </form>
+</section>`;
+}
+
+const REVIEW_FORM_JS =
+  `(function(){try{var f=document.getElementById('review-form');if(!f)return;` +
+  `var ni=f.querySelector('input[name=reviewer]'),ta=f.querySelector('textarea[name=comment]'),err=document.getElementById('rv-err');` +
+  `if(ni&&ni.type!=='hidden'){try{var sv=localStorage.getItem('hs-reviewer-name');if(sv&&!ni.value)ni.value=sv;}catch(e){}}` +
+  `function show(m){if(err){err.textContent=m;err.hidden=false;}}` +
+  `f.addEventListener('submit',function(e){var d=e.submitter?e.submitter.value:'';` +
+  `if(ni&&ni.type!=='hidden'){var nm=ni.value.trim();if(!nm){e.preventDefault();show('请填写你的称呼');ni.focus();return;}try{localStorage.setItem('hs-reviewer-name',nm);}catch(_){}}` +
+  `if(d==='changes_requested'&&(!ta||!ta.value.trim())){e.preventDefault();show('请填写修改意见');if(ta)ta.focus();return;}` +
+  `f.querySelectorAll('button').forEach(function(b){b.disabled=true;});});` +
+  `}catch(e){}})();`;
 
 /** Markdown 阅读页;nav 时渲染合集导航;updatedAt 非空显示"更新于";saveToken 非空出「保存这份稿」 */
 export function readingPage(o: {
@@ -304,8 +421,9 @@ export function readingPage(o: {
   nav?: CollectionNav;
   updatedAt?: number | null;
   saveToken?: string;
+  review?: ReviewPageData;
 }): string {
-  const { title, articleHtml, toc, nav, updatedAt, saveToken } = o;
+  const { title, articleHtml, toc, nav, updatedAt, saveToken, review } = o;
   const pageTitle = nav ? `${title} · ${nav.collectionTitle}` : title;
   const crumb = nav
     ? `<div class="crumb"><a href="/">← 目录</a><span class="sep">·</span>${esc(nav.collectionTitle)}</div>`
@@ -351,24 +469,37 @@ export function readingPage(o: {
   ${showSide ? sidebar({ nav, toc, prefs: true }) : ""}
   <div class="progress"><i></i></div>
   <div class="wrap">
-    <main>${crumb}${articleHtml}${nav ? prevNext(nav) : ""}</main>
+    <main>${crumb}${articleHtml}${review ? reviewBlock(review) : ""}${nav ? prevNext(nav) : ""}</main>
     <footer>${saveLink(saveToken)}<span class="dot"></span><a href="${FOOT_HREF}" target="_blank" rel="noopener">${FOOT_SIG}</a>${upd}</footer>
   </div>
-  ${widget}${pageJs}
+  ${widget}${pageJs}${review ? `<script>${REVIEW_FORM_JS}</script>` : ""}
 </body></html>`;
 }
 
-/** 合集目录页;saveToken 非空时页脚出「保存这份稿」 */
-export function tocPage(collectionTitle: string, docs: NavDoc[], meta: string, saveToken?: string): string {
+/** 合集目录页;saveToken 非空时页脚出「保存这份稿」;review 时展示审批进度与逐篇状态 */
+export function tocPage(
+  collectionTitle: string,
+  docs: NavDoc[],
+  meta: string,
+  saveToken?: string,
+  review?: { overallStatus: string; approved: number; total: number; changesRequested: number; pending: number },
+): string {
   const rows = docs.map(d =>
-    `<a class="row" href="/${d.index}"><span class="n">${d.index}</span><span class="t">${esc(d.title)}</span><span class="arw">→</span></a>`
+    `<a class="row" href="/${d.index}"><span class="n">${d.index}</span><span class="t">${esc(d.title)}</span>` +
+    (d.status ? `<span class="rowst"><span class="st ${d.status}"></span>${esc(reviewStatusLabel(d.status))}</span>` : "") +
+    `<span class="arw">→</span></a>`
   ).join("");
+  const reviewLine = review
+    ? `<div class="meta rvmeta">审批进度：${esc(reviewStatusLabel(review.overallStatus))} · 已通过 ${review.approved}/${review.total} · 需修改 ${review.changesRequested} · 待审 ${review.pending}</div>`
+    : "";
   return `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">${FAVICON_LINK}
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(collectionTitle)}</title>
 <style>${BASE_CSS}
   .meta{color:var(--muted);font-size:13.5px;margin:-16px 0 28px}
+  .rvmeta{margin-top:-20px}
+  .rowst{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   .list{margin:0;border-top:1px solid var(--border)}
   .row{display:flex;align-items:center;gap:16px;padding:16px 6px;border-bottom:1px solid var(--border);color:var(--fg);min-height:48px}
   .row:hover{color:var(--accent)}
@@ -382,6 +513,7 @@ export function tocPage(collectionTitle: string, docs: NavDoc[], meta: string, s
   <main>
     <h1>${esc(collectionTitle)}</h1>
     <div class="meta">${esc(meta)}</div>
+    ${reviewLine}
     <div class="list">${rows}</div>
   </main>
   <footer>${saveLink(saveToken)}<span class="dot"></span><a href="${FOOT_HREF}" target="_blank" rel="noopener">${FOOT_SIG}</a></footer>
@@ -396,13 +528,20 @@ export function tocPage(collectionTitle: string, docs: NavDoc[], meta: string, s
  * 合集(篇数 ≥ 2)时胶囊为三段式 `‹ | ● 目录 · n/N | ›`:左右箭头是原生超链接直跳相邻篇,
  * 首尾篇用置灰占位(同等宽度,不隐藏)防止连续翻页时胶囊宽度跳动;单篇仍为单按钮胶囊。
  */
-export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs: boolean; deskHidden?: boolean }): string {
-  const { nav, toc, prefs, deskHidden } = opts;
+export function readerWidget(opts: {
+  nav?: CollectionNav;
+  toc: TocItem[];
+  prefs: boolean;
+  deskHidden?: boolean;
+  review?: HtmlReviewConfig;
+}): string {
+  const { nav, toc, prefs, deskHidden, review } = opts;
   const isCollection = !!nav && nav.docs.length >= 2;
   const pos = nav ? ` · ${nav.current}/${nav.docs.length}` : "";
-  const title = nav ? esc(nav.collectionTitle) : "阅读工具";
-  // 胶囊标签:合集显示「目录 · n/N」,独立单篇(仅偏好/无篇目)显示「阅读工具」
-  const pillLabel = nav ? `目录${pos}` : "阅读工具";
+  const title = nav ? esc(nav.collectionTitle) : (review ? "审阅表态" : "阅读工具");
+  // 胶囊标签:合集显示「目录 · n/N」,独立单篇(仅偏好/无篇目)显示「阅读工具」;纯审批页显示「审阅表态」
+  const pillLabel = nav ? `目录${pos}` : (review ? "审阅表态" : "阅读工具");
+  const curDocStatus = nav ? nav.docs.find((d) => d.index === nav.current)?.status : review?.status;
 
   // 相邻篇(仅在合集且篇数 ≥ 2 时启用;首尾篇分别缺省为置灰占位)
   const prevDoc = isCollection ? nav!.docs.find((d) => d.index === nav!.current - 1) : undefined;
@@ -421,10 +560,36 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
       nav.docs
         .map(
           (d) =>
-            `<a class="doc${d.index === nav.current ? " on" : ""}" href="/${d.index}"><i>${d.index}</i><span>${esc(d.title)}</span></a>`,
+            `<a class="doc${d.index === nav.current ? " on" : ""}" href="/${d.index}">` +
+            (d.status ? `<span class="st ${d.status}" title="${esc(reviewStatusLabel(d.status))}"></span>` : "") +
+            `<i>${d.index}</i><span>${esc(d.title)}</span></a>`,
         )
         .join("") +
       `</div>`
+    : "";
+
+  const reviewSection = review
+    ? `<div class="sec rvsec"><div class="lb">审阅 · v${review.version} · ${esc(reviewStatusLabel(review.status))}</div>` +
+      (review.isCollection
+        ? `<div class="rvsum">已通过 ${review.approved}/${review.total} · 需修改 ${review.changesRequested} · 待审 ${review.pending}</div>`
+        : "") +
+      (review.entries.length > 0
+        ? `<div class="rvent">` + review.entries.map((e) =>
+            `<div class="rvrow"><b>${esc(e.name)}</b> · ${esc(reviewStatusLabel(e.decision))}` +
+            (e.comment ? `<div class="rvc">${esc(e.comment)}</div>` : "") +
+            `</div>`
+          ).join("") + `</div>`
+        : "") +
+      `<form class="rvform" id="hrf" method="POST" action="/__review">` +
+      `<input type="hidden" name="doc" value="${review.docIndex}">` +
+      (review.reviewer.mode === "grant"
+        ? `<div class="rvid">以「${esc(review.reviewer.name)}」身份表态</div>`
+        : `<input class="rvin" id="hrn" name="reviewer" maxlength="50" required placeholder="你的称呼（必填）" autocomplete="off">`) +
+      `<textarea class="rvta" id="hrt" name="comment" maxlength="2000" rows="3" placeholder="「需修改」请写清哪里要改（必填）；「通过」可留空"></textarea>` +
+      `<div class="rverr" id="hre" role="alert" hidden></div>` +
+      `<div class="rvbtns"><button type="submit" name="decision" value="approved" class="rvb ok">通过</button>` +
+      `<button type="submit" name="decision" value="changes_requested" class="rvb no">需修改</button></div>` +
+      `</form></div>`
     : "";
 
   const tocSection =
@@ -456,6 +621,8 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
             padding:9px 14px;background:#1A1D24;color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:999px;
             box-shadow:0 4px 18px rgba(0,0,0,.32);cursor:pointer;font-size:13px;font-weight:600;line-height:1}
       .pill .dot{width:7px;height:7px;border-radius:50%;background:#F0784F}
+      .pill .dot.approved{background:#2e9e5b}.pill .dot.changes_requested{background:#d9534f}
+      .pill .dot.updated_pending{background:#3b82f6}.pill .dot.in_review{background:#d99b00}
       .pill.nav{gap:0;padding:0;height:38px;align-items:stretch;overflow:hidden;cursor:default}
       .pill.nav .navbtn{display:inline-flex;align-items:center;justify-content:center;min-width:36px;padding:0 6px;
             color:#fff;text-decoration:none;font-size:19px;font-weight:700;line-height:1;cursor:pointer}
@@ -483,6 +650,23 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
       .doc:hover,.toc:hover{background:#f2f0ed}
       .doc.on{background:#f2f0ed;border-left-color:#E2603C;font-weight:600}
       .doc i{color:#8b8b90;font-style:normal;font-size:12px;font-variant-numeric:tabular-nums}
+      .st{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:#b9b9c0}
+      .st.approved{background:#2e9e5b}.st.changes_requested{background:#d9534f}
+      .st.updated_pending{background:#3b82f6}.st.in_review{background:#d99b00}
+      .rvsec .lb{margin-top:6px}
+      .rvsum{font-size:12px;color:#8b8b90;padding:0 8px 4px}
+      .rvent{margin:4px 8px 8px;display:flex;flex-direction:column;gap:6px}
+      .rvrow{font-size:12.5px;line-height:1.45;background:#f2f0ed;border-radius:7px;padding:6px 8px;word-break:break-word}
+      .rvc{color:#6e6e73;white-space:pre-wrap;margin-top:2px}
+      .rvform{display:flex;flex-direction:column;gap:6px;padding:4px 8px 10px}
+      .rvin,.rvta{width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid #e5e2dd;border-radius:7px;background:#fff;color:#1d1d1f;font:inherit;font-size:12.5px}
+      .rvta{min-height:64px;resize:vertical}
+      .rvid{font-size:12.5px;color:#1d1d1f}
+      .rvbtns{display:flex;gap:6px}
+      .rvb{flex:1;padding:7px 0;border-radius:7px;border:0;font:inherit;font-weight:650;font-size:12.5px;cursor:pointer}
+      .rvb.ok{background:#2e9e5b;color:#fff}.rvb.no{background:#d9534f;color:#fff}
+      .rvb:disabled{opacity:.6}
+      .rverr{color:#d9534f;font-size:12px}
       .toc.l3{padding-left:22px;font-size:13px}.toc.l4{padding-left:34px;font-size:12.5px;color:#6e6e73}
       .seg{display:flex;gap:6px;padding:4px 8px 8px}
       .seg button{flex:1;padding:7px 0;border:1px solid #e5e2dd;background:#fff;border-radius:8px;cursor:pointer;font-size:13px;color:#1d1d1f}
@@ -494,6 +678,7 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
         .panel{background:#22242a;color:#e8e6e3;border-color:#2e3036}
         .hd{border-color:#2e3036}.hd .x{color:#8b8b90}.sec+.sec{border-color:#2e3036}.brand{border-color:#2e3036}
         .doc,.toc{color:#e8e6e3}.doc:hover,.toc:hover,.doc.on{background:#2a2d34}
+        .rvrow{background:#2a2d34}.rvin,.rvta{background:#2a2d34;border-color:#2e3036;color:#e8e6e3}.rvc{color:#8b8b90}.rvid{color:#e8e6e3}.rvsum{color:#8b8b90}
         .toc.l4{color:#8b8b90}
         .seg button{background:#2a2d34;border-color:#2e3036;color:#e8e6e3}.seg button.on{background:#F0784F;border-color:#F0784F;color:#17181c}
       }
@@ -504,13 +689,13 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
       isCollection
         ? `<div class="pill nav" role="group" aria-label="篇目导航">` +
           `${prevNav}<span class="sep" aria-hidden="true"></span>` +
-          `<button class="mid" id="p" type="button" aria-label="打开目录" aria-expanded="false"><span class="dot"></span>${pillLabel}</button>` +
+          `<button class="mid" id="p" type="button" aria-label="打开目录" aria-expanded="false"><span class="dot${curDocStatus ? " " + curDocStatus : ""}"></span>${pillLabel}</button>` +
           `<span class="sep" aria-hidden="true"></span>${nextNav}</div>`
-        : `<button class="pill" id="p" type="button" aria-label="打开阅读工具"><span class="dot"></span>${pillLabel}</button>`
+        : `<button class="pill" id="p" type="button" aria-label="打开阅读工具"><span class="dot${curDocStatus ? " " + curDocStatus : ""}"></span>${pillLabel}</button>`
     }
     <div class="panel" id="n" role="dialog" aria-label="阅读工具">
       <div class="hd"><span class="t">${title}</span><span class="x" id="x" aria-label="关闭">×</span></div>
-      <div class="body">${docsSection}${tocSection}${prefsSection}</div>
+      <div class="body">${docsSection}${reviewSection}${tocSection}${prefsSection}</div>
       <a class="brand" href="${FOOT_HREF}" target="_blank" rel="noopener">${FOOT_SIG}</a>
     </div>`;
 
@@ -529,6 +714,19 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
     `var cs=localStorage.getItem('hs-size')||'m',cw=localStorage.getItem('hs-width')||'m';mark('size',cs);mark('width',cw);` +
     `r.querySelectorAll('.seg[data-k=\"size\"] button').forEach(function(b){b.addEventListener('click',function(){var v=b.getAttribute('data-size');localStorage.setItem('hs-size',v);document.documentElement.style.setProperty('--reading-size',SZ[v]);mark('size',v)})});` +
     `r.querySelectorAll('.seg[data-k=\"width\"] button').forEach(function(b){b.addEventListener('click',function(){var v=b.getAttribute('data-width');localStorage.setItem('hs-width',v);document.documentElement.style.setProperty('--reading-width',WD[v]);mark('width',v)})});` +
+    // 审批表态表单(Shadow DOM 内):称呼本地记忆 + 「需修改」必填校验 + 提交中禁用
+    `var rf=r.getElementById('hrf');if(rf){` +
+    `var rn=r.getElementById('hrn'),rt=r.getElementById('hrt'),rerr=r.getElementById('hre');` +
+    `function rshow(m){if(rerr){rerr.textContent=m;rerr.hidden=false;}}` +
+    `try{if(rn){var sv=localStorage.getItem('hs-reviewer-name');if(sv&&!rn.value)rn.value=sv;}}catch(e){}` +
+    `rf.addEventListener('submit',function(e){var d=e.submitter?e.submitter.value:'';` +
+    `if(rn){var nm=rn.value.trim();if(!nm){e.preventDefault();rshow('请填写你的称呼');rn.focus();return;}try{localStorage.setItem('hs-reviewer-name',nm);}catch(_){}}` +
+    `if(d==='changes_requested'&&(!rt||!rt.value.trim())){e.preventDefault();rshow('请填写修改意见');if(rt)rt.focus();return;}` +
+    `rf.querySelectorAll('button').forEach(function(b){b.disabled=true;});});` +
+    `try{var q=new URLSearchParams(location.search).get('reviewed');` +
+    `if(q==='approved'||q==='changes_requested'){var t=document.createElement('div');t.textContent='已提交：'+(q==='approved'?'通过':'需修改');` +
+    `t.style.cssText='position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:2147483647;background:#1A1D24;color:#fff;padding:9px 16px;border-radius:999px;font:600 13px -apple-system,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.3)';` +
+    `document.body.appendChild(t);setTimeout(function(){t.remove()},4000);}}catch(e){}}` +
     `}catch(e){var a=document.createElement('a');a.href='/';a.textContent='\\u2190 目录';` +
     `a.style.cssText='position:fixed;left:16px;bottom:16px;z-index:2147483647;background:#1A1D24;color:#fff;padding:9px 14px;border-radius:999px;text-decoration:none;font:600 13px sans-serif';` +
     `document.body.appendChild(a);}})();</script>`
@@ -536,10 +734,38 @@ export function readerWidget(opts: { nav?: CollectionNav; toc: TocItem[]; prefs:
 }
 
 /** 把合集悬浮导航注入 html 篇目:插到最后一个 </body> 前,缺失则追加 */
-export function injectCollectionNav(html: string, nav: CollectionNav): string {
-  const w = readerWidget({ nav, toc: [], prefs: false });
+export function injectCollectionNav(html: string, nav: CollectionNav, review?: HtmlReviewConfig): string {
+  const w = readerWidget({ nav, toc: [], prefs: false, review });
   const i = html.toLowerCase().lastIndexOf("</body>");
   return i === -1 ? html + w : html.slice(0, i) + w + html.slice(i);
+}
+
+/** 单篇裸 HTML 开启审批时注入 Shadow DOM 表态入口 */
+export function injectHtmlReview(html: string, review: HtmlReviewConfig): string {
+  const w = readerWidget({ toc: [], prefs: false, review });
+  const i = html.toLowerCase().lastIndexOf("</body>");
+  return i === -1 ? html + w : html.slice(0, i) + w + html.slice(i);
+}
+
+/** 阅读页表态校验失败（空称呼/空修改意见等）：保留用户可返回重填，不丢已填内容 */
+export function reviewErrorPage(message: string, backHref: string): string {
+  return `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">${FAVICON_LINK}
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>提交未成功 · HSpace</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#17181c;color:#e8e6e3;
+       font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;padding:24px}
+  .card{max-width:420px;background:#212329;border:1px solid #31343b;border-radius:16px;padding:24px 26px;text-align:center}
+  h1{font-size:18px;margin:0 0 8px}p{color:#a9a9af;margin:0 0 18px}
+  a{display:inline-block;padding:10px 18px;border-radius:10px;background:#F0784F;color:#fff;text-decoration:none;font-weight:650}
+  button{display:block;width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid #31343b;background:transparent;color:#e8e6e3;font:inherit;cursor:pointer}
+</style></head>
+<body><div class="card"><h1>提交未成功</h1><p>${esc(message)}</p>
+<a href="${esc(backHref)}">返回阅读页</a>
+<button type="button" id="bk">返回上一页（保留已填内容）</button></div>
+<script>document.getElementById('bk').onclick=function(){history.back()};</script>
+</body></html>`;
 }
 
 export function lockedPage(): string {

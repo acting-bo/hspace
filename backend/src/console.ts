@@ -5,6 +5,13 @@
 import { randomToken, sha256b64, verifyScopedToken } from "./crypto";
 import { sessionOwner, readCookie } from "./auth";
 import type { Env } from "./index";
+import { aggregateVersion } from "./reviews";
+import {
+  compactSummary,
+  loadCurrentDocs,
+  loadReviewRows,
+  type CompactReviewSummary,
+} from "./review-store";
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -19,6 +26,8 @@ interface PageRowLite {
   hits: number;
   protected: number;
   object_key: string;
+  version: number;
+  approval_enabled: number;
 }
 
 // saves LEFT JOIN pages 的行:据此判定收藏状态(可打开/已过期/已失效)
@@ -121,9 +130,19 @@ export async function serveConsole(url: URL, request: Request, env: Env, ctx: Ex
 
   const { results: pages } = await env.DB.prepare(
     `SELECT slug, filename, created_at, expires_at, hits,
-            (password_hash IS NOT NULL) AS protected, object_key
+            (password_hash IS NOT NULL) AS protected, object_key, version, approval_enabled
      FROM pages WHERE owner_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 200`
   ).bind(ownerId).all<PageRowLite>();
+
+  // 开启审批的页面：批量算出当前版本紧凑汇总（列表行徽标 + 摘要）
+  const reviewSummaries: Record<string, CompactReviewSummary> = {};
+  await Promise.all(
+    (pages ?? []).filter((p) => p.approval_enabled).map(async (p) => {
+      const rows = await loadReviewRows(env, p.slug);
+      const docs = await loadCurrentDocs(env, p);
+      reviewSummaries[p.slug] = compactSummary(aggregateVersion(p.version, docs, rows));
+    })
+  );
 
   // 收藏列表:LEFT JOIN 源稿判定状态(源稿失效/过期后仍留墓碑,标题冗余存于 saves)。
   // 上限 == SAVE_MAX,故取满不截断(配额保证行数 ≤ SAVE_MAX,列表不会静默藏行)
@@ -161,6 +180,7 @@ export async function serveConsole(url: URL, request: Request, env: Env, ctx: Ex
     keyCreatedAt: keyRow.created_at,
     fromVscode,
     pages: pages ?? [],
+    reviewSummaries,
     saves,
     justSaved: url.searchParams.get("saved") === "1",
     saveExpired: url.searchParams.get("save_expired") === "1",
@@ -217,6 +237,21 @@ code{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:#f0f2f
 .gin{font:inherit;padding:5px 10px;border:1px solid #cfd4da;border-radius:6px;flex:1;min-width:160px}
 .fresh{background:#eafaf0;border:1px solid #bfe8cd;border-radius:6px;padding:8px 12px;margin:0 0 8px;font-size:14px}
 .expired{color:#c0392b}
+.st{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:#b9b9c0}
+.st.approved{background:#2e9e5b}.st.changes_requested{background:#d9534f}
+.st.updated_pending{background:#3b82f6}.st.in_review{background:#d99b00}
+.apmeta{display:inline-flex;align-items:center;gap:5px}
+.rvhd{display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between;margin-bottom:6px}
+.rsel{font:inherit;padding:5px 8px;border:1px solid #cfd4da;border-radius:6px;background:#fff}
+.rfilters{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.rfilters .btn.on{background:#1b1f24;color:#fff;border-color:#1b1f24}
+.rdoc{padding:8px 0;border-top:1px solid #edf0f2}
+.rdoc-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rdoc-t{font-weight:600;flex:1}
+.rbadge{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:#666e77}
+.rent{margin:6px 0 0 18px;padding:6px 10px;background:#f8f9fa;border:1px solid #edf0f2;border-radius:6px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+.rent .rm{color:#666e77;font-size:12px}
+.rnote{color:#666e77;font-size:12.5px;margin:4px 0 8px}
 </style>`;
 
 const shell = (inner: string) => `<!doctype html>
@@ -250,6 +285,7 @@ interface ConsoleData {
   keyCreatedAt: number;
   fromVscode: boolean;
   pages: PageRowLite[];
+  reviewSummaries: Record<string, CompactReviewSummary>;
   saves: SaveView[];
   justSaved: boolean;
   saveExpired: boolean;
@@ -262,7 +298,21 @@ const pageType = (key: string) =>
   key.endsWith("/index.json") ? "collection" : key.endsWith(".md") ? "markdown" : "html";
 const fmtDate = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10);
 
-function pagesSection(pages: PageRowLite[], domain: string): string {
+function approvalText(s: CompactReviewSummary, isCollection: boolean): string {
+  if (s.overallStatus === "pending") return "review pending";
+  if (s.overallStatus === "updated_pending") return "updated — awaiting re-review";
+  if (s.overallStatus === "approved") return isCollection ? `all ${s.total} approved` : "approved";
+  if (s.overallStatus === "in_review") return `${s.approved}/${s.total} approved`;
+  return isCollection
+    ? `${s.approved}/${s.total} approved · ${s.changesRequested} changes requested`
+    : "changes requested";
+}
+
+function pagesSection(
+  pages: PageRowLite[],
+  domain: string,
+  reviewSummaries: Record<string, CompactReviewSummary>,
+): string {
   if (pages.length === 0) {
     return `<p class="note">No pages yet. Publish a draft from the VS Code extension, MCP, or API — it will show up here.</p>`;
   }
@@ -271,16 +321,23 @@ function pagesSection(pages: PageRowLite[], domain: string): string {
     const expired = p.expires_at !== null && p.expires_at < ts;
     const expiry = p.expires_at === null ? "no expiry"
       : expired ? `expired ${fmtDate(p.expires_at)}` : `expires ${fmtDate(p.expires_at)}`;
+    const rs = reviewSummaries[p.slug];
+    const isColl = p.object_key.endsWith("/index.json");
+    const ap = p.approval_enabled && rs
+      ? ` · <span class="apmeta"><span class="st ${rs.overallStatus}"></span>${esc(approvalText(rs, isColl))}</span>`
+      : "";
     // 过期页「弃置即死」(PATCH 返 410),不出 Renew,只留 Delete
-    return `<div class="page" data-slug="${esc(p.slug)}">
+    return `<div class="page" data-slug="${esc(p.slug)}" data-approval="${p.approval_enabled ? 1 : 0}">
   <div class="prow">
     <div class="pmain">
       <a href="https://${esc(p.slug)}.${esc(domain)}" target="_blank" rel="noopener"><b>${esc(p.filename || p.slug)}</b></a>
-      <div class="meta">${esc(p.slug)} · ${pageType(p.object_key)} · ${p.hits} views · <span${expired ? ' class="expired"' : ""}>${expiry}</span>${p.protected ? " · password" : ""}</div>
+      <div class="meta">${esc(p.slug)} · ${pageType(p.object_key)} · ${p.hits} views · <span${expired ? ' class="expired"' : ""}>${expiry}</span>${p.protected ? " · password" : ""}${ap}</div>
     </div>
     <div class="pacts">
       <button class="btn sm" data-act="grants">People</button>
-      <button class="btn sm" data-act="versions">Versions</button>${expired ? "" : `
+      <button class="btn sm" data-act="versions">Versions</button>
+      <button class="btn sm" data-act="reviews">Reviews</button>${expired ? "" : `
+      <button class="btn sm" data-act="approval">${p.approval_enabled ? "Approval: on" : "Approval: off"}</button>
       <button class="btn sm" data-act="renew">Renew 30d</button>`}
       <button class="btn sm danger" data-act="delete">Delete</button>
     </div>
@@ -343,7 +400,7 @@ function consolePage(d: ConsoleData): string {
   </div>
   <div class="card">
     <h2>Pages</h2>
-    <div id="pagelist">${pagesSection(d.pages, d.domain)}</div>
+    <div id="pagelist">${pagesSection(d.pages, d.domain, d.reviewSummaries)}</div>
   </div>
   <div class="card">
     <h2>Saved</h2>
@@ -411,7 +468,10 @@ function consolePage(d: ConsoleData): string {
     } else if (act === "delete") {
       if (!confirm("Delete this page? The link stops working immediately.")) return;
       api("DELETE", "/pages/" + slug).then(function () { location.reload(); }).catch(alertErr);
-    } else if (act === "grants" || act === "versions") {
+    } else if (act === "approval") {
+      var on = page.getAttribute("data-approval") === "1";
+      api("PATCH", "/pages/" + slug, { approval: !on }).then(function () { location.reload(); }).catch(alertErr);
+    } else if (act === "grants" || act === "versions" || act === "reviews") {
       toggle(page, act, slug);
     }
   });
@@ -438,7 +498,9 @@ function consolePage(d: ConsoleData): string {
     // box 是唯一被重渲染的区域;一次性密码横幅插在 box 之外,撤销/新增他人不会冲掉它
     var box = el("div", null, "Loading…");
     exp.appendChild(box);
-    (kind === "grants" ? loadGrants(exp, box, slug) : loadVersions(box, slug)).catch(function (err) {
+    (kind === "grants" ? loadGrants(exp, box, slug)
+      : kind === "versions" ? loadVersions(box, slug)
+      : loadReviews(box, slug)).catch(function (err) {
       box.textContent = "Failed to load.";
       alertErr(err);
     });
@@ -503,6 +565,139 @@ function consolePage(d: ConsoleData): string {
         }
         box.appendChild(row);
       });
+    });
+  }
+
+  // 审批意见:按版本查看汇总/逐篇状态/明细;可筛选并复制「待修改意见」Markdown 清单
+  var RV_LABEL = {
+    pending: "Pending",
+    approved: "Approved",
+    changes_requested: "Changes requested",
+    updated_pending: "Updated — awaiting re-review",
+    in_review: "In review"
+  };
+  function rvLabel(s) { return RV_LABEL[s] || s; }
+  function fmtTs(epoch) {
+    return new Date(epoch * 1000).toISOString().slice(0, 16).replace("T", " ");
+  }
+  function loadReviews(box, slug) {
+    return api("GET", "/pages/" + slug + "/reviews?version=all").then(function (data) {
+      box.textContent = "";
+      var versions = data.versions && data.versions.length ? data.versions : [
+        { version: data.currentVersion, overallStatus: data.overallStatus, counts: data.counts, docs: data.docs }
+      ];
+      var selected = data.currentVersion;
+      var filter = "all";
+
+      var head = el("div", "rvhd");
+      var title = el("span");
+      title.appendChild(el("span", "st " + data.overallStatus));
+      title.appendChild(document.createTextNode(
+        " " + (data.isCollection ? "Collection" : "Single page") + (data.approvalEnabled ? "" : " · approval off")
+      ));
+      var sel = el("select", "rsel");
+      versions.forEach(function (v) {
+        var opt = el("option", null, "v" + v.version + (v.version === data.currentVersion ? " · current" : " · archived"));
+        opt.value = String(v.version);
+        if (v.version === selected) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.onchange = function () { selected = Number(sel.value); render(); };
+      head.appendChild(title); head.appendChild(sel);
+      box.appendChild(head);
+
+      var note = el("div", "rnote");
+      box.appendChild(note);
+      var filters = el("div", "rfilters");
+      box.appendChild(filters);
+      var copyBtn = el("button", "btn sm", "Copy changes (Markdown)");
+      box.appendChild(copyBtn);
+      var list = el("div");
+      box.appendChild(list);
+
+      function currentVersionData() {
+        for (var i = 0; i < versions.length; i++) if (versions[i].version === selected) return versions[i];
+        return versions[0];
+      }
+
+      function buildMarkdown(v) {
+        var lines = [];
+        v.docs.forEach(function (doc) {
+          var changes = (doc.reviews || []).filter(function (r) { return r.decision === "changes_requested"; });
+          if (!changes.length) return;
+          lines.push(data.isCollection ? "## #" + doc.index + " " + doc.title : "# " + doc.title);
+          changes.forEach(function (r) {
+            lines.push("- **" + r.reviewerName + "** (" + fmtTs(r.createdAt) + "): " + (r.comment || "").replace(/\n/g, " "));
+          });
+          lines.push("");
+        });
+        return lines.join("\n").trim();
+      }
+
+      copyBtn.onclick = function () {
+        var md = buildMarkdown(currentVersionData());
+        if (!md) {
+          copyBtn.textContent = "No changes requested";
+          setTimeout(function () { copyBtn.textContent = "Copy changes (Markdown)"; }, 1500);
+          return;
+        }
+        var done = function () {
+          copyBtn.textContent = "Copied";
+          setTimeout(function () { copyBtn.textContent = "Copy changes (Markdown)"; }, 1500);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(md).then(done).catch(function () {});
+        } else {
+          var ta = document.createElement("textarea");
+          ta.value = md; document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); done(); } catch (e) { /* ignore */ }
+          ta.remove();
+        }
+      };
+
+      function render() {
+        var v = currentVersionData();
+        var isCurrent = v.version === data.currentVersion;
+        note.textContent = "v" + v.version + " · " + rvLabel(v.overallStatus) +
+          " · approved " + v.counts.approved + "/" + v.counts.total +
+          " · changes " + v.counts.changesRequested +
+          " · pending " + (v.counts.pending + v.counts.updatedPending) +
+          (isCurrent ? "" : " · read-only archive");
+        filters.textContent = "";
+        var defs = [
+          ["all", "All", v.counts.total],
+          ["changes_requested", "Changes requested", v.counts.changesRequested],
+          ["approved", "Approved", v.counts.approved],
+          ["pending", "Pending", v.counts.pending + v.counts.updatedPending]
+        ];
+        defs.forEach(function (d) {
+          var b = el("button", "btn sm" + (filter === d[0] ? " on" : ""), d[1] + " (" + d[2] + ")");
+          b.onclick = function () { filter = d[0]; render(); };
+          filters.appendChild(b);
+        });
+        list.textContent = "";
+        v.docs.forEach(function (doc) {
+          var st = doc.status;
+          var bucket = st === "approved" ? "approved" : st === "changes_requested" ? "changes_requested" : "pending";
+          if (filter !== "all" && filter !== bucket) return;
+          var row = el("div", "rdoc");
+          var rh = el("div", "rdoc-h");
+          rh.appendChild(el("span", "rdoc-t", (data.isCollection ? "#" + doc.index + " " : "") + doc.title));
+          var badge = el("span", "rbadge");
+          badge.appendChild(el("span", "st " + st));
+          badge.appendChild(document.createTextNode(rvLabel(st)));
+          rh.appendChild(badge);
+          row.appendChild(rh);
+          (doc.reviews || []).forEach(function (r) {
+            var ent = el("div", "rent");
+            ent.appendChild(el("div", "rm", r.reviewerName + " · " + rvLabel(r.decision) + " · " + fmtTs(r.createdAt)));
+            if (r.comment) ent.appendChild(document.createTextNode(r.comment));
+            row.appendChild(ent);
+          });
+          list.appendChild(row);
+        });
+      }
+      render();
     });
   }
 })();

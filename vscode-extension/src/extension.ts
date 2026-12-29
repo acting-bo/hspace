@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
+import { dirname } from "node:path";
 import { ApiClient, PublishResult, CollectionFile, Grant, errorMessage, oneClickUrl } from "./api";
+import { prepareDocsWithImages } from "./images";
 
 const SECRET_KEY = "hspace.apiKey";
 const STATE_KEY = "hspace.recent";
@@ -19,6 +21,8 @@ interface Record {
   version?: number;      // 当前内容版本
   updatedAt?: string | null; // 最近更新时间(ISO)
   expiresAt?: string | null; // 过期时间(ISO);所有链接都有有效期(null 仅第一方置顶内容)
+  approvalEnabled?: boolean; // 是否开启审批模式
+  reviewSummary?: string;    // 当前版本审批摘要(如 "需修改 · 1/3 通过")
 }
 
 // ─────────────────────────── activate ───────────────────────────
@@ -32,6 +36,10 @@ export function activate(context: vscode.ExtensionContext) {
 
   reg("hspace.publish", (uri?: vscode.Uri) => publishCommand(context, provider, uri));
   reg("hspace.publishFolder", (uri?: vscode.Uri, uris?: vscode.Uri[]) => publishFolderCommand(context, provider, uri, uris));
+  reg("hspace.publishWithApproval", (uri?: vscode.Uri) => publishCommand(context, provider, uri, true));
+  reg("hspace.publishFolderWithApproval", (uri?: vscode.Uri, uris?: vscode.Uri[]) => publishFolderCommand(context, provider, uri, uris, true));
+  reg("hspace.toggleApproval", (node?: RecentNode) => node && toggleApproval(context, provider, node.record));
+  reg("hspace.viewReviews", (node?: RecentNode) => node && viewReviews(context, provider, node.record));
   reg("hspace.signIn", () => signIn(context));
   reg("hspace.setApiKey", () => setApiKey(context));
   reg("hspace.signOut", () => signOut(context));
@@ -61,7 +69,12 @@ async function getClient(context: vscode.ExtensionContext): Promise<ApiClient> {
   return new ApiClient(base, key || undefined);
 }
 
-async function publishCommand(context: vscode.ExtensionContext, provider: RecentProvider, uriArg?: vscode.Uri) {
+async function publishCommand(
+  context: vscode.ExtensionContext,
+  provider: RecentProvider,
+  uriArg?: vscode.Uri,
+  approval = false,
+) {
   const uri = resolveTargetUri(uriArg);
   if (!uri) {
     vscode.window.showWarningMessage("Open or select a file first.");
@@ -89,9 +102,15 @@ async function publishCommand(context: vscode.ExtensionContext, provider: Recent
         const text = await readHtml(uri);
         const client = await getClient(context);
         const filename = uri.path.split("/").pop() || (isMd ? "index.md" : "index.html");
+        const prepared = await prepareDocsWithImages(
+          [{ name: filename, content: text, format: isMd ? "markdown" : "html", baseDir: dirname(uri.fsPath) }],
+          client,
+        );
         const result: PublishResult = await client.publish({
-          ...(isMd ? { markdown: text } : { html: text }),
+          ...(isMd ? { markdown: prepared.docs[0].content } : { html: prepared.docs[0].content }),
           filename, password, expiresIn,
+          ...(approval ? { approval: true } : {}),
+          ...(prepared.images ? { images: prepared.images } : {}),
         });
 
         await saveRecord(context, {
@@ -105,6 +124,7 @@ async function publishCommand(context: vscode.ExtensionContext, provider: Recent
           contentType: isMd ? "md" : "html",
           version: 1,
           expiresAt: result.expiresAt,
+          approvalEnabled: approval || result.approvalEnabled,
         });
         provider.refresh();
 
@@ -134,7 +154,8 @@ async function publishFolderCommand(
   context: vscode.ExtensionContext,
   provider: RecentProvider,
   uri?: vscode.Uri,
-  uris?: vscode.Uri[]
+  uris?: vscode.Uri[],
+  approval = false,
 ) {
   // 收集候选文件：多选文件优先,否则把 uri 当文件夹读取单层
   let candidates: Candidate[];
@@ -201,15 +222,26 @@ async function publishFolderCommand(
     { location: vscode.ProgressLocation.Notification, title: "Publishing collection…" },
     async () => {
       try {
-        const files: CollectionFile[] = picks.map((p) =>
-          p.c.isMd ? { name: p.c.name, markdown: p.c.text } : { name: p.c.name, html: p.c.text }
-        );
         const client = await getClient(context);
+        const prepared = await prepareDocsWithImages(
+          picks.map((p) => ({
+            name: p.c.name,
+            content: p.c.text,
+            format: p.c.isMd ? ("markdown" as const) : ("html" as const),
+            baseDir: dirname(p.c.uri.fsPath),
+          })),
+          client,
+        );
+        const files: CollectionFile[] = prepared.docs.map((d) =>
+          d.format === "markdown" ? { name: d.name, markdown: d.content } : { name: d.name, html: d.content }
+        );
         const days = Math.min(Math.max(vscode.workspace.getConfiguration("hspace").get<number>("defaultExpiryDays", 7), 1), 30);
         const expiresIn = days * 86400;
 
         const result: PublishResult = await client.publish({
           files, title: title || defaultTitle, password, expiresIn,
+          ...(approval ? { approval: true } : {}),
+          ...(prepared.images ? { images: prepared.images } : {}),
         });
 
         await saveRecord(context, {
@@ -222,6 +254,7 @@ async function publishFolderCommand(
           kind: "collection",
           docs: result.docs,
           expiresAt: result.expiresAt,
+          approvalEnabled: approval || result.approvalEnabled,
         });
         provider.refresh();
 
@@ -295,9 +328,26 @@ async function updateContent(context: vscode.ExtensionContext, provider: RecentP
       { modal: true }, "Update"
     );
     if (ok !== "Update") return;
-    const files: CollectionFile[] = candidates.map((c) =>
-      c.isMd ? { name: c.name, markdown: c.text } : { name: c.name, html: c.text });
-    await runUpdate(client, rec, { files, title: rec.filename }, provider, context);
+    try {
+      const prepared = await prepareDocsWithImages(
+        candidates.map((c) => ({
+          name: c.name,
+          content: c.text,
+          format: c.isMd ? ("markdown" as const) : ("html" as const),
+          baseDir: dirname(c.uri.fsPath),
+        })),
+        client,
+      );
+      const files: CollectionFile[] = prepared.docs.map((d) =>
+        d.format === "markdown" ? { name: d.name, markdown: d.content } : { name: d.name, html: d.content }
+      );
+      await runUpdate(client, rec, {
+        files, title: rec.filename,
+        ...(prepared.images ? { images: prepared.images } : {}),
+      }, provider, context);
+    } catch (e) {
+      vscode.window.showErrorMessage(`Update failed: ${errorMessage(e)}`);
+    }
     return;
   }
 
@@ -318,8 +368,22 @@ async function updateContent(context: vscode.ExtensionContext, provider: RecentP
     { modal: true }, "Update"
   );
   if (ok !== "Update") return;
-  const text = await readHtml(uri);
-  await runUpdate(client, rec, isMd ? { markdown: text } : { html: text }, provider, context);
+  try {
+    const text = await readHtml(uri);
+    const prepared = await prepareDocsWithImages(
+      [{ name: uri.path.split("/").pop() || "draft", content: text, format: isMd ? "markdown" : "html", baseDir: dirname(uri.fsPath) }],
+      client,
+    );
+    await runUpdate(
+      client, rec,
+      isMd
+        ? { markdown: prepared.docs[0].content, ...(prepared.images ? { images: prepared.images } : {}) }
+        : { html: prepared.docs[0].content, ...(prepared.images ? { images: prepared.images } : {}) },
+      provider, context,
+    );
+  } catch (e) {
+    vscode.window.showErrorMessage(`Update failed: ${errorMessage(e)}`);
+  }
 }
 
 async function runUpdate(
@@ -498,6 +562,80 @@ async function copyLink(url: string) {
   vscode.window.showInformationMessage("Link copied.");
 }
 
+// ---- 审批模式:开关 / 查看意见 ----
+async function toggleApproval(context: vscode.ExtensionContext, provider: RecentProvider, rec: Record) {
+  const next = !rec.approvalEnabled;
+  const ok = await vscode.window.showWarningMessage(
+    next
+      ? `Turn on approval mode for "${rec.filename}"? Reviewers can click Approve / Needs changes on the reading page without signing in.`
+      : `Turn off approval mode for "${rec.filename}"? The review UI is hidden; existing reviews are kept.`,
+    { modal: true },
+    next ? "Turn on" : "Turn off",
+  );
+  if (!ok) return;
+  try {
+    const client = await getClient(context);
+    await client.patch(rec.slug, { approval: next }, rec.editToken || undefined);
+    rec.approvalEnabled = next;
+    await replaceRecord(context, rec);
+    provider.refresh();
+    vscode.window.showInformationMessage(next ? "Approval mode turned on." : "Approval mode turned off.");
+  } catch (e) {
+    vscode.window.showErrorMessage(`Failed: ${errorMessage(e)}`);
+  }
+}
+
+const REVIEW_STATUS_LABELS: { [key: string]: string } = {
+  pending: "Pending",
+  approved: "Approved",
+  changes_requested: "Changes requested",
+  updated_pending: "Updated — awaiting re-review",
+  in_review: "In review",
+};
+
+async function viewReviews(context: vscode.ExtensionContext, provider: RecentProvider, rec: Record) {
+  try {
+    const client = await getClient(context);
+    const r = await client.reviews(rec.slug, "current", rec.editToken || undefined);
+    if (!r.approvalEnabled) {
+      const pick = await vscode.window.showInformationMessage(
+        `Approval mode is off for "${rec.filename}".`,
+        "Turn on approval", "Open console",
+      );
+      if (pick === "Turn on approval") await toggleApproval(context, provider, rec);
+      if (pick === "Open console") vscode.env.openExternal(vscode.Uri.parse(CONSOLE_URL));
+      return;
+    }
+    const items: (vscode.QuickPickItem & { openConsole?: boolean })[] = [];
+    items.push({
+      label: `$(globe) Open full console`,
+      description: `v${r.currentVersion} · ${REVIEW_STATUS_LABELS[r.overallStatus] ?? r.overallStatus} · ${r.counts.approved}/${r.counts.total} approved`,
+      openConsole: true,
+    });
+    for (const doc of r.docs) {
+      items.push({
+        label: `${r.isCollection ? `#${doc.index} ${doc.title}` : doc.title}`,
+        description: `${REVIEW_STATUS_LABELS[doc.status] ?? doc.status}${doc.reviews.length ? ` · ${doc.reviews.length} review(s)` : ""}`,
+        kind: vscode.QuickPickItemKind.Separator,
+      });
+      for (const e of doc.reviews) {
+        items.push({
+          label: `${e.decision === "approved" ? "$(check)" : "$(comment-discussion)"} ${e.reviewerName}`,
+          description: `${e.decision === "approved" ? "Approved" : "Changes requested"} · ${new Date(e.createdAt * 1000).toLocaleString()}`,
+          detail: e.comment ?? "",
+        });
+      }
+    }
+    const pick = await vscode.window.showQuickPick(items, {
+      placeHolder: `Reviews for "${rec.filename}" — current version v${r.currentVersion}`,
+      ignoreFocusOut: true,
+    });
+    if (pick?.openConsole) vscode.env.openExternal(vscode.Uri.parse(CONSOLE_URL));
+  } catch (e) {
+    vscode.window.showErrorMessage(`Failed to load reviews: ${errorMessage(e)}`);
+  }
+}
+
 // ---- 每人一链:管理访问人 ----
 async function manageGrants(context: vscode.ExtensionContext, rec: Record) {
   if (rec.editToken) {
@@ -590,6 +728,10 @@ async function refreshStats(context: vscode.ExtensionContext, provider: RecentPr
             rec.version = s.version;
             rec.updatedAt = s.updatedAt;
             rec.expiresAt = s.expiresAt;
+            rec.approvalEnabled = s.approvalEnabled;
+            rec.reviewSummary = s.reviewSummary
+              ? `${REVIEW_STATUS_LABELS[s.reviewSummary.overallStatus] ?? s.reviewSummary.overallStatus}${s.reviewSummary.total ? ` · ${s.reviewSummary.approved}/${s.reviewSummary.total}` : ""}`
+              : undefined;
             rec.statsAt = new Date().toISOString();
           } catch {
             // 页面可能已过期/删除;保留原值,不打断整体刷新
@@ -659,16 +801,20 @@ class RecentNode extends vscode.TreeItem {
     );
     const views = record.hits === undefined ? "" : `👁 ${record.hits}`;
     const ver = record.version && record.version > 1 ? `v${record.version}` : "";
+    const rev = record.approvalEnabled ? (record.reviewSummary ? `审批:${record.reviewSummary}` : "审批") : "";
     const exp = expiryHint(record.expiresAt);
     const base = isColl ? `Collection · ${record.docs?.length ?? 0} docs` : new URL(record.url).hostname;
-    this.description = [base, views, ver, exp.badge].filter(Boolean).join(" · ");
+    this.description = [base, views, ver, rev, exp.badge].filter(Boolean).join(" · ");
     const viewLine = record.hits === undefined
       ? "Views: click refresh"
       : `Views: ${record.hits}${isColl ? " (index + docs)" : ""}`;
     const verLine = record.version && record.version > 1
       ? `\nVersion: v${record.version}${record.updatedAt ? ` · updated ${new Date(record.updatedAt).toLocaleDateString()}` : ""}`
       : "";
-    this.tooltip = `${record.url}\nPublished ${new Date(record.createdAt).toLocaleString()}\n${viewLine}${verLine}\n${exp.line}`;
+    const revLine = record.approvalEnabled
+      ? `\nApproval: on${record.reviewSummary ? ` (${record.reviewSummary})` : ""}`
+      : "";
+    this.tooltip = `${record.url}\nPublished ${new Date(record.createdAt).toLocaleString()}\n${viewLine}${verLine}${revLine}\n${exp.line}`;
     this.iconPath = new vscode.ThemeIcon(isColl ? "book" : record.passwordProtected ? "lock" : "globe");
     this.contextValue = "hspacePage";
     // 合集节点展开看篇目,不整体跳转;单页点击直接打开

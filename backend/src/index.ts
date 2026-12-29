@@ -18,8 +18,34 @@ import {
   verifyScopedToken,
 } from "./crypto";
 import { renderMarkdown } from "./render";
+import { validateImage, referencedImageIds, validateImageRefs, type ImageMime } from "./image";
 import { rawHtmlHeaders, shellHeaders, withNonce, nonce } from "./headers";
-import { passwordPage, notFoundPage, lockedPage, readingPage, tocPage, injectCollectionNav, CollectionNav } from "./html";
+import {
+  passwordPage,
+  notFoundPage,
+  lockedPage,
+  readingPage,
+  tocPage,
+  injectCollectionNav,
+  injectHtmlReview,
+  reviewErrorPage,
+  CollectionNav,
+  type NavDoc,
+  type ReviewPageData,
+  type HtmlReviewConfig,
+} from "./html";
+import { aggregateVersion, type DocInfo, type ReviewRow, type ReviewVersionSummary } from "./reviews";
+import {
+  compactSummary,
+  currentReviewSummary,
+  loadCurrentDocs,
+  loadDocsForObjectKey,
+  loadReviewRows,
+  loadVersionRows,
+  toReviewEntry,
+  toVersionSummary,
+  truncChars,
+} from "./review-store";
 import { openapiSpec } from "./openapi";
 import { landingPage } from "./landing";
 import { privacyPage, termsPage, reportPage } from "./pages";
@@ -48,6 +74,13 @@ export interface Env {
   ANON_MAX_DOCS: string;
   MAX_DOCS: string;
   SAVE_MAX: string;
+  ANON_MAX_IMAGE_BYTES: string;
+  MAX_IMAGE_BYTES: string;
+  ANON_MAX_IMAGES: string;
+  MAX_IMAGES: string;
+  ANON_MAX_IMAGE_TOTAL_BYTES: string;
+  MAX_IMAGE_TOTAL_BYTES: string;
+  IMAGE_SESSION_TTL: string;
 }
 
 /** R2 中合集清单(pages/<slug>/index.json)的结构 */
@@ -71,14 +104,59 @@ interface PageRow {
   status: string;
   version: number;
   updated_at: number | null;
+  approval_enabled: number;
 }
 
 const now = () => Math.floor(Date.now() / 1000);
+
+/**
+ * 惰性建表/加列：生产 D1 不靠外部迁移命令，部署后首个请求自动补齐（幂等）。
+ * 每个 isolate 只成功执行一次；失败会清掉缓存，下次请求重试。
+ */
+let schemaPromise: Promise<void> | null = null;
+function ensureSchema(env: Env): Promise<void> {
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      const stmts = [
+        `CREATE TABLE IF NOT EXISTS upload_sessions (
+          id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, owner_id TEXT,
+          max_images INTEGER NOT NULL, max_image_bytes INTEGER NOT NULL, max_total_bytes INTEGER NOT NULL,
+          used_images INTEGER NOT NULL DEFAULT 0, used_bytes INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER)`,
+        `CREATE TABLE IF NOT EXISTS images (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, client_key TEXT, owner_id TEXT, slug TEXT,
+          mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, object_key TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'staged', created_at INTEGER NOT NULL, expires_at INTEGER)`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_images_session_client ON images(session_id, client_key)`,
+        `CREATE INDEX IF NOT EXISTS idx_images_slug ON images(slug)`,
+        `CREATE TABLE IF NOT EXISTS page_images (
+          slug TEXT NOT NULL, page_version INTEGER NOT NULL, image_id TEXT NOT NULL,
+          PRIMARY KEY (slug, page_version, image_id))`,
+        `CREATE TABLE IF NOT EXISTS reviews (
+          id TEXT PRIMARY KEY, slug TEXT NOT NULL, page_version INTEGER NOT NULL,
+          doc_index INTEGER NOT NULL DEFAULT 0, doc_title TEXT, grant_id TEXT,
+          reviewer_name TEXT NOT NULL, decision TEXT NOT NULL, comment TEXT, created_at INTEGER NOT NULL)`,
+        `CREATE INDEX IF NOT EXISTS idx_reviews_slug_ver ON reviews(slug, page_version, doc_index)`,
+      ];
+      for (const sql of stmts) await env.DB.prepare(sql).run();
+      try {
+        await env.DB.prepare("ALTER TABLE pages ADD COLUMN approval_enabled INTEGER NOT NULL DEFAULT 0").run();
+      } catch {
+        /* 列已存在 */
+      }
+    })().catch((e) => {
+      schemaPromise = null;
+      throw e;
+    });
+  }
+  return schemaPromise;
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const host = url.hostname;
+    await ensureSchema(env);
 
     // 第一方埋点 beacon(与域名无关,任意 origin 命中):无 Cookie、不存 IP、只聚合计数
     if (url.pathname === "/e") return recordEvent(url, env, ctx);
@@ -104,6 +182,8 @@ export default {
       // 内容子域全是 noindex 密码页,robots 显式全禁(与响应头 X-Robots-Tag 双保险)
       if (url.pathname === "/robots.txt") return robotsResp(false, env);
       const slug = host.slice(0, host.length - env.USERCONTENT_DOMAIN.length - 1);
+      const imgMatch = url.pathname.match(/^\/images\/([A-Za-z0-9_-]+)$/);
+      if (imgMatch && request.method === "GET") return serveImage(slug, imgMatch[1], request, env);
       return servePage(slug, url.pathname, request, env, ctx);
     }
     // dev 便利：/p/<slug>[/<n>] 也提供页面
@@ -140,10 +220,22 @@ async function handleApi(url: URL, request: Request, env: Env, ctx: ExecutionCon
 
   const path = url.pathname;
 
+  if (path === "/images/sessions" && request.method === "POST") return createImageSession(request, env, ctx);
+  const imgUploadMatch = path.match(/^\/images\/sessions\/([A-Za-z0-9_-]+)\/upload$/);
+  if (imgUploadMatch && request.method === "POST") return uploadImage(imgUploadMatch[1], request, env);
+  // dev 便利:/images/<id>(仅本机);线上内容子域走 <slug>.zhanjian.space/images/<id>
+  if ((url.hostname === "localhost" || url.hostname === "127.0.0.1") && request.method === "GET") {
+    const devImg = path.match(/^\/images\/([A-Za-z0-9_-]+)$/);
+    if (devImg) return serveImageById(devImg[1], request, env);
+  }
+
   if (path === "/publish" && request.method === "POST") return publish(request, env);
 
   const statsMatch = path.match(/^\/pages\/([A-Za-z0-9]+)\/stats$/);
   if (statsMatch && request.method === "GET") return statsPage(statsMatch[1], request, env);
+
+  const reviewsMatch = path.match(/^\/pages\/([A-Za-z0-9]+)\/reviews$/);
+  if (reviewsMatch && request.method === "GET") return reviewsPage(reviewsMatch[1], request, env);
 
   const versionsMatch = path.match(/^\/pages\/([A-Za-z0-9]+)\/versions$/);
   if (versionsMatch && request.method === "GET") return listVersions(versionsMatch[1], request, env);
@@ -267,6 +359,23 @@ async function publish(request: Request, env: Env): Promise<Response> {
   );
   if (totalSize > maxSize) return json({ error: "too_large", maxBytes: maxSize }, 413);
 
+  // 审批模式开关（默认关闭）
+  const approvalEnabled = body.approval === true ? 1 : 0;
+
+  // 图片：必须来自本次上传会话，且文档里的 /images/<id> 引用都来自它
+  let attach: ImageAttach | null = null;
+  if (body.images !== undefined && body.images !== null) {
+    const input = parseImageAttach(body.images);
+    if ("error" in input) return json({ error: input.error }, 400);
+    const loaded = await loadImageAttach(env, input, ownerId, prepared);
+    if ("error" in loaded) return json({ error: loaded.error }, loaded.status);
+    attach = loaded;
+  } else {
+    for (const d of prepared) {
+      if (referencedImageIds(d.content).length > 0) return json({ error: "unknown_image_ref" }, 400);
+    }
+  }
+
   // 全局匿名日配额熔断：兜住 R2/D1 成本
   if (!ownerId && !(await allowGlobalBudget(totalSize, env))) {
     return json({ error: "service_busy" }, 503);
@@ -288,6 +397,11 @@ async function publish(request: Request, env: Env): Promise<Response> {
     passwordSalt = p.salt;
   }
 
+  // 原子消费上传会话（并发重复发布只有一个能成功）
+  if (attach && !(await consumeImageSession(env, attach.session.id))) {
+    return json({ error: "session_consumed" }, 409);
+  }
+
   // 生成唯一 slug 并写 R2(v1 用现有 key 布局)
   const slug = await uniqueSlug(env);
   const collectionTitle = isCollection
@@ -305,22 +419,25 @@ async function publish(request: Request, env: Env): Promise<Response> {
   const ts = now();
   await env.DB.prepare(
     `INSERT INTO pages (slug, owner_id, edit_token_hash, object_key, filename,
-       password_hash, password_salt, created_at, expires_at, size_bytes, hits, status, version, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', 1, ?)`
+       password_hash, password_salt, created_at, expires_at, size_bytes, hits, status, version, updated_at, approval_enabled)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', 1, ?, ?)`
   ).bind(
     slug, ownerId, editTokenHash, objectKey, dbFilename,
-    passwordHash, passwordSalt, ts, expiresAt, totalSize, ts
+    passwordHash, passwordSalt, ts, expiresAt, totalSize, ts, approvalEnabled
   ).run();
   await env.DB.prepare(
     "INSERT INTO versions (slug, version, object_key, size_bytes, created_at) VALUES (?, 1, ?, ?, ?)"
   ).bind(slug, objectKey, totalSize, ts).run();
+  if (attach) await attachImages(env, attach, slug, 1, expiresAt);
 
   return json({
     slug,
     url: `https://${slug}.${env.USERCONTENT_DOMAIN}`,
     expiresAt: expiresAt ? new Date(expiresAt * 1000).toISOString() : null,
     passwordProtected: !!passwordHash,
+    approvalEnabled: !!approvalEnabled,
     ...(docsResp ? { docs: docsResp } : {}),
+    ...(attach ? { images: attach.images.length } : {}),
     editToken,
   });
 }
@@ -386,6 +503,9 @@ async function patchPage(slug: string, request: Request, env: Env): Promise<Resp
 
   const sets: string[] = [];
   const args: unknown[] = [];
+  let attach: ImageAttach | null = null;
+  let attachVersion = 0;
+  let expiresAt = page.expires_at;
 
   // 内容更新(版本化):html/markdown 单篇,或 files[] 合集;每次升一版,旧版保留
   const pageIsCollection = page.object_key.endsWith("/index.json");
@@ -425,7 +545,24 @@ async function patchPage(slug: string, request: Request, env: Env): Promise<Resp
     );
     if (totalSize > maxSize) return json({ error: "too_large", maxBytes: maxSize }, 413);
 
+    // 图片：与发布同样的会话校验；文档里的站内图片引用必须来自本次会话
+    if (body.images !== undefined && body.images !== null) {
+      const input = parseImageAttach(body.images);
+      if ("error" in input) return json({ error: input.error }, 400);
+      const loaded = await loadImageAttach(env, input, page.owner_id, newDocs);
+      if ("error" in loaded) return json({ error: loaded.error }, loaded.status);
+      attach = loaded;
+    } else {
+      for (const d of newDocs) {
+        if (referencedImageIds(d.content).length > 0) return json({ error: "unknown_image_ref" }, 400);
+      }
+    }
+    if (attach && !(await consumeImageSession(env, attach.session.id))) {
+      return json({ error: "session_consumed" }, 409);
+    }
+
     const nextVersion = page.version + 1;
+    attachVersion = nextVersion;
     const collTitle = wantCollectionUpdate
       ? (typeof body.title === "string" && body.title.trim() ? body.title.slice(0, 200) : (page.filename || "合集"))
       : "";
@@ -436,6 +573,8 @@ async function patchPage(slug: string, request: Request, env: Env): Promise<Resp
     ).bind(slug, nextVersion, written.objectKey, totalSize, ts).run();
     sets.push("object_key = ?", "size_bytes = ?", "version = ?", "updated_at = ?");
     args.push(written.objectKey, totalSize, nextVersion, ts);
+  } else if (body.images !== undefined && body.images !== null) {
+    return json({ error: "images_require_content" }, 400);
   }
 
   if ("password" in body) {
@@ -455,14 +594,25 @@ async function patchPage(slug: string, request: Request, env: Env): Promise<Resp
     const maxTtl = Number(env.OWNER_MAX_TTL);
     const reqTtl = typeof body.expiresIn === "number" ? body.expiresIn : maxTtl;
     const ttl = Math.min(Math.max(reqTtl, 60), maxTtl);
-    sets.push("expires_at = ?"); args.push(now() + ttl);
+    expiresAt = now() + ttl;
+    sets.push("expires_at = ?"); args.push(expiresAt);
+  }
+
+  if (typeof body.approval === "boolean") {
+    sets.push("approval_enabled = ?"); args.push(body.approval ? 1 : 0);
   }
 
   if (sets.length === 0) return json({ error: "nothing_to_update" }, 400);
 
   args.push(slug);
   await env.DB.prepare(`UPDATE pages SET ${sets.join(", ")} WHERE slug = ?`).bind(...args).run();
-  return json({ ok: true, slug });
+  if (attach) await attachImages(env, attach, slug, attachVersion, expiresAt);
+  return json({
+    ok: true,
+    slug,
+    ...(attachVersion ? { version: attachVersion } : {}),
+    ...(typeof body.approval === "boolean" ? { approvalEnabled: body.approval } : {}),
+  });
 }
 
 // ---- DELETE /pages/:slug ----
@@ -484,6 +634,14 @@ async function deletePage(slug: string, request: Request, env: Env): Promise<Res
     } while (cursor);
   }
   await env.DB.prepare("UPDATE pages SET status = 'deleted' WHERE slug = ?").bind(slug).run();
+  // 图片与审批记录随页面一并清理，避免孤儿数据
+  const imgs = await env.DB.prepare("SELECT object_key FROM images WHERE slug = ?").bind(slug).all<{ object_key: string }>();
+  if (imgs.results && imgs.results.length > 0) {
+    await env.BUCKET.delete(imgs.results.map((r) => r.object_key));
+  }
+  await env.DB.prepare("DELETE FROM page_images WHERE slug = ?").bind(slug).run();
+  await env.DB.prepare("DELETE FROM images WHERE slug = ?").bind(slug).run();
+  await env.DB.prepare("DELETE FROM reviews WHERE slug = ?").bind(slug).run();
   return json({ ok: true });
 }
 
@@ -492,10 +650,18 @@ async function listPages(request: Request, env: Env): Promise<Response> {
   const ownerId = await authOwner(request, env);
   if (!ownerId) return json({ error: "unauthorized" }, 401);
   const { results } = await env.DB.prepare(
-    `SELECT slug, filename, created_at, expires_at, hits, (password_hash IS NOT NULL) AS protected
+    `SELECT slug, filename, created_at, expires_at, hits, (password_hash IS NOT NULL) AS protected,
+            approval_enabled, object_key, version
      FROM pages WHERE owner_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 200`
-  ).bind(ownerId).all();
-  return json({ pages: results });
+  ).bind(ownerId).all<Record<string, unknown> & { approval_enabled: number; object_key: string; filename: string | null; version: number; slug: string }>();
+  // 审批开启的页面附上当前版本的紧凑汇总（管理页/插件列表避免 N+1 请求）
+  const pages = await Promise.all((results ?? []).map(async (p) => {
+    const { object_key, version, ...rest } = p;
+    if (!p.approval_enabled) return { ...rest, approvalEnabled: false };
+    const { summary } = await currentReviewSummary(env, { slug: p.slug, object_key, filename: p.filename, version });
+    return { ...rest, approvalEnabled: true, reviewSummary: compactSummary(summary) };
+  }));
+  return json({ pages });
 }
 
 // ============================ 读者收藏(一期:引用型) ============================
@@ -587,6 +753,11 @@ async function statsPage(slug: string, request: Request, env: Env): Promise<Resp
   const page = await getPage(env, slug);
   if (!page || page.status !== "active") return json({ error: "not_found" }, 404);
   if ((await mutateRole(page, request, env)) === "none") return json({ error: "forbidden" }, 403);
+  let reviewSummary: ReturnType<typeof compactSummary> | undefined;
+  if (page.approval_enabled) {
+    const { summary } = await currentReviewSummary(env, page);
+    reviewSummary = compactSummary(summary);
+  }
   return json({
     slug,
     hits: page.hits,
@@ -596,6 +767,64 @@ async function statsPage(slug: string, request: Request, env: Env): Promise<Resp
     isCollection: page.object_key.endsWith("/index.json"),
     version: page.version,
     updatedAt: page.updated_at ? new Date(page.updated_at * 1000).toISOString() : null,
+    approvalEnabled: !!page.approval_enabled,
+    ...(reviewSummary ? { reviewSummary } : {}),
+  });
+}
+
+// ---- GET /pages/:slug/reviews?version=current|all|<N> ----（审批结果与意见明细）
+async function reviewsPage(slug: string, request: Request, env: Env): Promise<Response> {
+  const page = await getPage(env, slug);
+  // 过期/下架页面仍可只读查看历史审批（直到彻底删除）
+  if (!page || page.status === "deleted") return json({ error: "not_found" }, 404);
+  if ((await mutateRole(page, request, env)) === "none") return json({ error: "forbidden" }, 403);
+
+  const versionParam = new URL(request.url).searchParams.get("version") || "current";
+  const isCollection = page.object_key.endsWith("/index.json");
+  const rows = await loadReviewRows(env, slug);
+  const currentDocs = await loadCurrentDocs(env, page);
+  const currentSummary = aggregateVersion(page.version, currentDocs, rows);
+  const versionRows = await loadVersionRows(env, slug);
+
+  const summaryOf = async (v: number, objectKey: string): Promise<ReviewVersionSummary> => {
+    if (v === page.version) return currentSummary;
+    const docs = await loadDocsForObjectKey(env, page, objectKey);
+    return aggregateVersion(v, docs, rows);
+  };
+
+  let selectedVersion = page.version;
+  let versions: ReturnType<typeof toVersionSummary>[] = [];
+  let targetSummary: ReviewVersionSummary = currentSummary;
+
+  if (versionParam === "all") {
+    // 以 versions 表为准（含当前版本）；按版本号倒序
+    const list = versionRows.some((r) => r.version === page.version)
+      ? versionRows
+      : [{ version: page.version, object_key: page.object_key }, ...versionRows];
+    const summaries = await Promise.all(list.map((r) => summaryOf(r.version, r.object_key)));
+    versions = summaries.sort((a, b) => b.version - a.version).map(toVersionSummary);
+  } else if (/^\d+$/.test(versionParam)) {
+    const v = Number(versionParam);
+    const row = versionRows.find((r) => r.version === v);
+    if (!row && v !== page.version) return json({ error: "version_not_found" }, 404);
+    selectedVersion = v;
+    targetSummary = v === page.version ? currentSummary : await summaryOf(v, row!.object_key);
+    versions = [toVersionSummary(targetSummary)];
+  }
+
+  return json({
+    slug,
+    approvalEnabled: !!page.approval_enabled,
+    isCollection,
+    currentVersion: page.version,
+    version: selectedVersion,
+    overallStatus: targetSummary.overallStatus,
+    counts: targetSummary.counts,
+    docs: toVersionSummary(targetSummary).docs,
+    versions,
+    reviews: rows
+      .filter((r) => r.page_version === selectedVersion)
+      .map(toReviewEntry),
   });
 }
 
@@ -718,17 +947,425 @@ async function mutateRole(page: PageRow, request: Request, env: Env): Promise<"o
   return "none";
 }
 
+// ============================ 图片直传 ============================
+
+interface UploadSessionRow {
+  id: string;
+  token_hash: string;
+  owner_id: string | null;
+  max_images: number;
+  max_image_bytes: number;
+  max_total_bytes: number;
+  used_images: number;
+  used_bytes: number;
+  created_at: number;
+  expires_at: number;
+  consumed_at: number | null;
+}
+
+interface ImageRow {
+  id: string;
+  session_id: string;
+  client_key: string | null;
+  owner_id: string | null;
+  slug: string | null;
+  mime: ImageMime;
+  size_bytes: number;
+  object_key: string;
+  status: string;
+  created_at: number;
+  expires_at: number | null;
+}
+
+interface ImageAttach {
+  session: UploadSessionRow;
+  images: ImageRow[];
+}
+
+/** 独立于发布限速的图片上传会话限速 */
+async function allowImageRate(key: string, limit: number, env: Env): Promise<boolean> {
+  const hourKey = `ir:${key}:${Math.floor(Date.now() / 3_600_000)}`;
+  const n = Number((await env.RATELIMIT.get(hourKey)) ?? "0");
+  if (n >= limit) return false;
+  await env.RATELIMIT.put(hourKey, String(n + 1), { expirationTtl: 3600 });
+  return true;
+}
+
+/** 流式读取请求体，超过上限立即中止（不先读进无限请求体） */
+async function readBodyLimited(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+// ---- POST /images/sessions ----（创建短期上传会话）
+async function createImageSession(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const hasAuthHeader = !!request.headers.get("Authorization");
+  const ownerId = await authOwner(request, env);
+  if (hasAuthHeader && !ownerId) return json({ error: "invalid_api_key" }, 401);
+  if (!hasAuthHeader && !ownerId && hasSessionCookie(request)) return json({ error: "session_expired" }, 401);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
+  if (!(await allowImageRate(`is:${ip}`, ownerId ? 60 : 20, env))) return json({ error: "rate_limited" }, 429);
+
+  const maxImages = Number(ownerId ? env.MAX_IMAGES : env.ANON_MAX_IMAGES);
+  const maxImageBytes = Number(ownerId ? env.MAX_IMAGE_BYTES : env.ANON_MAX_IMAGE_BYTES);
+  const maxTotalBytes = Number(ownerId ? env.MAX_IMAGE_TOTAL_BYTES : env.ANON_MAX_IMAGE_TOTAL_BYTES);
+  const ttl = Number(env.IMAGE_SESSION_TTL || 1800);
+  const id = randomToken(12);
+  const token = randomToken(24);
+  const tokenHash = await sha256b64(token);
+  const ts = now();
+  const expiresAt = ts + ttl;
+
+  await env.DB.prepare(
+    `INSERT INTO upload_sessions (id, token_hash, owner_id, max_images, max_image_bytes, max_total_bytes,
+       used_images, used_bytes, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+  ).bind(id, tokenHash, ownerId, maxImages, maxImageBytes, maxTotalBytes, ts, expiresAt).run();
+
+  // 顺手清理过期暂存对象（非阻塞）
+  ctx.waitUntil(cleanupImages(env).catch(() => {}));
+
+  return json({
+    sessionId: id,
+    uploadToken: token,
+    expiresAt: new Date(expiresAt * 1000).toISOString(),
+    limits: { maxImages, maxImageBytes, maxTotalBytes },
+  });
+}
+
+// ---- POST /images/sessions/:sid/upload ----（上传单张图片，服务端按魔数校验）
+async function uploadImage(sid: string, request: Request, env: Env): Promise<Response> {
+  const session = await env.DB.prepare("SELECT * FROM upload_sessions WHERE id = ?")
+    .bind(sid).first<UploadSessionRow>();
+  if (!session) return json({ error: "session_not_found" }, 404);
+
+  const bearer = request.headers.get("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1] ?? "";
+  const token = (bearer || request.headers.get("X-Upload-Token") || "").trim();
+  if (!token || (await sha256b64(token)) !== session.token_hash) {
+    return json({ error: "invalid_upload_token" }, 401);
+  }
+  const ts = now();
+  if (session.consumed_at) return json({ error: "session_consumed" }, 409);
+  if (session.expires_at <= ts) return json({ error: "session_expired" }, 410);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
+  if (!(await allowImageRate(`up:${ip}`, 600, env))) return json({ error: "rate_limited" }, 429);
+
+  const declaredMime = (request.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+  const maxBytes = session.max_image_bytes;
+  const contentLength = Number(request.headers.get("Content-Length") || "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return json({ error: "image_too_large", maxBytes }, 413);
+  }
+  const bytes = await readBodyLimited(request, maxBytes);
+  if (bytes === null) return json({ error: "image_too_large", maxBytes }, 413);
+  if (bytes.length === 0) return json({ error: "missing_content" }, 400);
+
+  const checked = validateImage(bytes, declaredMime, maxBytes);
+  if ("error" in checked) {
+    return json({ error: checked.error, maxBytes }, checked.error === "image_too_large" ? 413 : 415);
+  }
+
+  // 幂等：同一会话内相同 Idempotency-Key 重试返回同一张图
+  const clientKey = (request.headers.get("Idempotency-Key") || "").slice(0, 120) || null;
+  if (clientKey) {
+    const existing = await env.DB.prepare(
+      "SELECT * FROM images WHERE session_id = ? AND client_key = ?"
+    ).bind(sid, clientKey).first<ImageRow>();
+    if (existing) return json({ id: existing.id, mime: existing.mime, sizeBytes: existing.size_bytes, duplicate: true });
+  }
+
+  // 原子预占会话配额（D1 条件写入，并发上传不会超卖）
+  const reserve = await env.DB.prepare(
+    `UPDATE upload_sessions SET used_images = used_images + 1, used_bytes = used_bytes + ?
+     WHERE id = ? AND consumed_at IS NULL AND expires_at > ?
+       AND used_images < max_images AND used_bytes + ? <= max_total_bytes`
+  ).bind(bytes.length, sid, ts, bytes.length).run();
+  if (!reserve.meta.changes) {
+    const fresh = await env.DB.prepare("SELECT * FROM upload_sessions WHERE id = ?")
+      .bind(sid).first<UploadSessionRow>();
+    if (!fresh) return json({ error: "session_not_found" }, 404);
+    if (fresh.consumed_at) return json({ error: "session_consumed" }, 409);
+    if (fresh.expires_at <= ts) return json({ error: "session_expired" }, 410);
+    if (fresh.used_images >= fresh.max_images) return json({ error: "too_many_images", maxImages: fresh.max_images }, 400);
+    return json({ error: "image_total_too_large", maxTotalBytes: fresh.max_total_bytes }, 413);
+  }
+
+  const rollbackQuota = async () => {
+    await env.DB.prepare(
+      "UPDATE upload_sessions SET used_images = used_images - 1, used_bytes = used_bytes - ? WHERE id = ?"
+    ).bind(bytes.length, sid).run().catch(() => {});
+  };
+
+  // 匿名上传字节也计入全局日配额，避免绕过匿名发布熔断
+  if (!session.owner_id && !(await allowGlobalBudget(bytes.length, env))) {
+    await rollbackQuota();
+    return json({ error: "service_busy" }, 503);
+  }
+
+  const imageId = randomToken(12);
+  const objectKey = `images/${imageId}`;
+  try {
+    await env.BUCKET.put(objectKey, bytes, { httpMetadata: { contentType: checked.mime } });
+    await env.DB.prepare(
+      `INSERT INTO images (id, session_id, client_key, owner_id, slug, mime, size_bytes, object_key, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'staged', ?, ?)`
+    ).bind(imageId, sid, clientKey, session.owner_id, checked.mime, bytes.length, objectKey, ts, session.expires_at).run();
+  } catch (e) {
+    await env.BUCKET.delete(objectKey).catch(() => {});
+    await rollbackQuota();
+    if (clientKey) {
+      const existing = await env.DB.prepare(
+        "SELECT * FROM images WHERE session_id = ? AND client_key = ?"
+      ).bind(sid, clientKey).first<ImageRow>();
+      if (existing) return json({ id: existing.id, mime: existing.mime, sizeBytes: existing.size_bytes, duplicate: true });
+    }
+    return json({ error: "upload_failed" }, 500);
+  }
+
+  return json({ id: imageId, mime: checked.mime, sizeBytes: bytes.length });
+}
+
+function parseImageAttach(raw: unknown): { sessionId: string; token: string; ids: string[] } | { error: string } {
+  if (!raw || typeof raw !== "object") return { error: "invalid_images" };
+  const r = raw as Record<string, unknown>;
+  const sessionId = typeof r.sessionId === "string" ? r.sessionId : "";
+  const token = typeof r.token === "string" ? r.token : "";
+  const ids = Array.isArray(r.ids)
+    ? [...new Set(r.ids.filter((x): x is string => typeof x === "string" && x.length > 0))]
+    : [];
+  if (!sessionId || !token || ids.length === 0 || ids.length > 500) return { error: "invalid_images" };
+  return { sessionId, token, ids };
+}
+
+/** 校验会话凭据、图片归属与文档引用（不做消费；消费见 consumeImageSession） */
+async function loadImageAttach(
+  env: Env,
+  input: { sessionId: string; token: string; ids: string[] },
+  expectedOwner: string | null,
+  docs: PreparedDoc[],
+): Promise<ImageAttach | { error: string; status: number }> {
+  const session = await env.DB.prepare("SELECT * FROM upload_sessions WHERE id = ?")
+    .bind(input.sessionId).first<UploadSessionRow>();
+  if (!session) return { error: "session_not_found", status: 404 };
+  if ((await sha256b64(input.token)) !== session.token_hash) return { error: "invalid_upload_token", status: 401 };
+  if (session.consumed_at) return { error: "session_consumed", status: 409 };
+  if (session.expires_at <= now()) return { error: "session_expired", status: 410 };
+  if ((session.owner_id ?? null) !== (expectedOwner ?? null)) return { error: "session_owner_mismatch", status: 403 };
+
+  const placeholders = input.ids.map(() => "?").join(",");
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM images WHERE session_id = ? AND id IN (${placeholders})`
+  ).bind(session.id, ...input.ids).all<ImageRow>();
+  if (!results || results.length !== input.ids.length) return { error: "invalid_image", status: 400 };
+  if (results.some((r) => r.status !== "staged")) return { error: "invalid_image", status: 400 };
+
+  const allowed = new Set(input.ids);
+  for (const d of docs) {
+    const v = validateImageRefs(d.content, allowed);
+    if (!v.ok) return { error: "unknown_image_ref", status: 400 };
+  }
+  return { session, images: results };
+}
+
+/** 原子消费会话：只有一次成功（防重放/并发双发） */
+async function consumeImageSession(env: Env, sessionId: string): Promise<boolean> {
+  const ts = now();
+  const res = await env.DB.prepare(
+    "UPDATE upload_sessions SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?"
+  ).bind(ts, sessionId, ts).run();
+  return !!res.meta.changes;
+}
+
+/** 把会话里的图片挂到文档版本上（随文档状态/有效期生效） */
+async function attachImages(env: Env, attach: ImageAttach, slug: string, version: number, expiresAt: number | null): Promise<void> {
+  const stmts = attach.images.flatMap((img) => [
+    env.DB.prepare(
+      "UPDATE images SET slug = ?, status = 'attached', expires_at = ? WHERE id = ? AND session_id = ?"
+    ).bind(slug, expiresAt, img.id, attach.session.id),
+    env.DB.prepare(
+      "INSERT OR REPLACE INTO page_images (slug, page_version, image_id) VALUES (?, ?, ?)"
+    ).bind(slug, version, img.id),
+  ]);
+  if (stmts.length > 0) await env.DB.batch(stmts);
+}
+
+/** 图片读取的门禁校验（不计数、不处理密码表单提交） */
+async function hasPageAccess(page: PageRow, request: Request, env: Env): Promise<boolean> {
+  const hasPagePw = !!(page.password_hash && page.password_salt);
+  const gated = hasPagePw || (await hasActiveGrants(env, page.slug));
+  if (!gated) return true;
+  const cookie = readCookie(request, `hs_${page.slug}`);
+  if (!cookie) return false;
+  const gid = await verifyCookie(env.COOKIE_SIGNING_SECRET, page.slug, cookie);
+  if (gid === "") return true;
+  if (gid) {
+    const g = await getGrant(env, gid);
+    return !!(g && g.slug === page.slug && g.revoked === 0);
+  }
+  return false;
+}
+
+const imageHeaders = (): HeadersInit => ({
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Robots-Tag": "noindex, nofollow",
+});
+
+// ---- GET <slug>.zhanjian.space/images/<id> ----（复用文档状态/到期/密码 Cookie/访问人撤销校验）
+async function serveImage(slug: string, imageId: string, request: Request, env: Env): Promise<Response> {
+  slug = slug.toLowerCase();
+  const img = await env.DB.prepare("SELECT * FROM images WHERE id = ? AND status = 'attached'")
+    .bind(imageId).first<ImageRow>();
+  if (!img || img.slug !== slug) return new Response(null, { status: 404, headers: imageHeaders() });
+
+  const page = await getPage(env, slug);
+  if (!page || page.status !== "active") return new Response(null, { status: 404, headers: imageHeaders() });
+  if (page.expires_at && page.expires_at < now()) return new Response(null, { status: 404, headers: imageHeaders() });
+  if (!page.owner_id && page.hits >= Number(env.ANON_MAX_HITS)) return new Response(null, { status: 404, headers: imageHeaders() });
+  if (!(await hasPageAccess(page, request, env))) return new Response(null, { status: 401, headers: imageHeaders() });
+
+  const obj = await env.BUCKET.get(img.object_key);
+  if (!obj) return new Response(null, { status: 404, headers: imageHeaders() });
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      "Content-Type": img.mime,
+      "Cache-Control": "private, no-cache",
+      "Vary": "Cookie",
+      "X-Content-Type-Options": "nosniff",
+      "X-Robots-Tag": "noindex, nofollow",
+    },
+  });
+}
+
+/** dev 便利:/images/<id>（仅本机） */
+async function serveImageById(imageId: string, request: Request, env: Env): Promise<Response> {
+  const img = await env.DB.prepare("SELECT slug FROM images WHERE id = ? AND status = 'attached'")
+    .bind(imageId).first<{ slug: string | null }>();
+  if (!img?.slug) return new Response(null, { status: 404, headers: imageHeaders() });
+  return serveImage(img.slug, imageId, request, env);
+}
+
+/** 后台回收：过期暂存、已消费未挂载、已删除/过期文档的图片对象（幂等、限量） */
+async function cleanupImages(env: Env): Promise<void> {
+  const ts = now();
+  const staged = await env.DB.prepare(
+    `SELECT i.id, i.object_key FROM images i
+     LEFT JOIN upload_sessions s ON s.id = i.session_id
+     WHERE i.status = 'staged'
+       AND (s.id IS NULL OR s.expires_at < ? OR (s.consumed_at IS NOT NULL AND s.consumed_at < ?))
+     LIMIT 50`
+  ).bind(ts, ts - 3600).all<{ id: string; object_key: string }>();
+  const attached = await env.DB.prepare(
+    `SELECT i.id, i.object_key FROM images i JOIN pages p ON p.slug = i.slug
+     WHERE p.status != 'active' OR (p.expires_at IS NOT NULL AND p.expires_at < ?)
+     LIMIT 50`
+  ).bind(ts).all<{ id: string; object_key: string }>();
+
+  const dead = [...(staged.results ?? []), ...(attached.results ?? [])];
+  if (dead.length > 0) {
+    await env.BUCKET.delete(dead.map((d) => d.object_key));
+    const ids = dead.map((d) => d.id);
+    const ph = ids.map(() => "?").join(",");
+    await env.DB.prepare(`DELETE FROM page_images WHERE image_id IN (${ph})`).bind(...ids).run();
+    await env.DB.prepare(`DELETE FROM images WHERE id IN (${ph})`).bind(...ids).run();
+  }
+  await env.DB.prepare("DELETE FROM upload_sessions WHERE expires_at < ?").bind(ts - 3600).run();
+}
+
 // ============================ 提供页面 ============================
+
+type Reviewer = { mode: "grant"; name: string } | { mode: "input" };
+
+interface ReviewRenderContext {
+  reviewer: Reviewer;
+  reviewed: string | null;
+}
+
+/** 组装单篇阅读页的审批视图数据 */
+function buildReviewPageData(
+  summary: ReviewVersionSummary,
+  docIndex: number,
+  reviewer: Reviewer,
+  isCollection: boolean,
+  reviewed: string | null,
+): ReviewPageData {
+  const doc = summary.docs.find((d) => d.index === docIndex);
+  return {
+    version: summary.version,
+    docIndex,
+    status: doc?.status ?? "pending",
+    overallStatus: summary.overallStatus,
+    approved: summary.counts.approved,
+    total: summary.counts.total,
+    changesRequested: summary.counts.changesRequested,
+    pending: summary.counts.pending + summary.counts.updatedPending,
+    reviewer,
+    entries: (doc?.reviews ?? []).map((r) => ({
+      name: r.reviewer_name,
+      decision: r.decision,
+      comment: r.comment,
+      at: r.created_at,
+    })),
+    reviewed,
+    isCollection,
+  };
+}
+
+/**
+ * 本地 dev 走 /p/<slug>/... 前缀时，把表单的根相对 action="/__review"
+ * 改写为带前缀的路径，线上（内容子域）保持不变。
+ */
+function fixDevReviewAction(body: string, request: Request, slug: string): string {
+  const u = new URL(request.url);
+  if (!u.pathname.startsWith("/p/")) return body;
+  return body.replace(/action="\/__review"/g, `action="/p/${slug}/__review"`);
+}
+
+function pageHtmlResp(body: string, status: number, request: Request, slug: string): Response {
+  return htmlResp(fixDevReviewAction(body, request, slug), status);
+}
 
 async function servePage(slug: string, docPath: string, request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   slug = slug.toLowerCase(); // 域名不区分大小写，slug 统一按小写存取
   if (!/^[a-z0-9]+$/.test(slug)) return htmlResp(notFoundPage(), 404);
+
+  const devImg = docPath.match(/^\/images\/([A-Za-z0-9_-]+)$/);
+  if (devImg && request.method === "GET") return serveImage(slug, devImg[1], request, env);
 
   const page = await getPage(env, slug);
   if (!page || page.status !== "active") return htmlResp(notFoundPage(), 404);
   if (page.expires_at && page.expires_at < now()) return htmlResp(notFoundPage(), 404);
   // 匿名页面访问量封顶,防止被当成免费 CDN / 钓鱼分发渠道
   if (!page.owner_id && page.hits >= Number(env.ANON_MAX_HITS)) return htmlResp(notFoundPage(), 404);
+
+  // 审批表态提交：独立分支（在任何密码表单解析之前，避免把表态 POST 误记成密码失败）
+  if (docPath === "/__review" || docPath === "/__review/") {
+    return handleReviewSubmit(slug, page, request, env);
+  }
 
   // 收藏「免密开门」:console 签发的 60s 单次 open 令牌 → 种正常密码 Cookie(24h)后 303 回裸路径。
   // 单次消费(KV 标记),防令牌被复制成可分享的绕门链接;失效则忽略、回落正常密码门。
@@ -818,13 +1455,22 @@ async function servePage(slug: string, docPath: string, request: Request, env: E
     );
   }
 
+  // 审稿人身份：每人一链且有 label → 自动带名；否则（公共链/无 label/无密码页）必填称呼
+  let reviewer: Reviewer = { mode: "input" };
+  if (attributedGrantId) {
+    const g = await getGrant(env, attributedGrantId);
+    const label = (g?.label || "").trim();
+    if (label) reviewer = { mode: "grant", name: truncChars(label, 50) };
+  }
+  const reviewed = new URL(request.url).searchParams.get("reviewed");
+
   // 「保存这份稿」凭证:签入当前归因(共享密码为 ""),读者点击后到 console 收藏时据此重验钥匙。
   // 1h 有效(留出登录时间);仅 md 阅读页/合集下发,裸 html 篇目一期不注入(见 design-save.md)。
   const saveToken = await signScopedToken(env.COOKIE_SIGNING_SECRET, "save", slug, attributedGrantId, now() + 3600);
 
   // 合集：目录页 / 篇目页
   if (page.object_key.endsWith("/index.json")) {
-    return serveCollection(env, page, docPath, saveToken);
+    return serveCollection(env, page, docPath, request, saveToken, { reviewer, reviewed });
   }
 
   const obj = await env.BUCKET.get(page.object_key);
@@ -835,28 +1481,74 @@ async function servePage(slug: string, docPath: string, request: Request, env: E
     const md = await obj.text();
     const { html: article, toc } = renderMarkdown(md);
     const updated = page.version > 1 && page.updated_at ? page.updated_at : null;
-    return htmlResp(readingPage({ title: mdTitle(md, page.filename), articleHtml: article, toc, updatedAt: updated, saveToken }), 200);
+    let review: ReviewPageData | undefined;
+    if (page.approval_enabled) {
+      const rows = await loadReviewRows(env, slug);
+      const docs: DocInfo[] = [{ index: 0, title: mdTitle(md, page.filename) }];
+      const summary = aggregateVersion(page.version, docs, rows);
+      review = buildReviewPageData(summary, 0, reviewer, false, reviewed);
+    }
+    return pageHtmlResp(
+      readingPage({ title: mdTitle(md, page.filename), articleHtml: article, toc, updatedAt: updated, saveToken, review }),
+      200, request, slug
+    );
+  }
+
+  // 裸 HTML 单篇：开启审批时注入 Shadow DOM 表态入口（不改原 DOM）
+  if (page.approval_enabled) {
+    const rows = await loadReviewRows(env, slug);
+    const docs: DocInfo[] = [{ index: 0, title: page.filename || slug }];
+    const summary = aggregateVersion(page.version, docs, rows);
+    const cfg: HtmlReviewConfig = buildReviewPageData(summary, 0, reviewer, false, reviewed);
+    return new Response(fixDevReviewAction(injectHtmlReview(await obj.text(), cfg), request, slug), {
+      status: 200,
+      headers: rawHtmlHeaders(),
+    });
   }
 
   return new Response(obj.body, { status: 200, headers: rawHtmlHeaders() });
 }
 
 /** 合集分发：docPath "/" → 目录页；"/<n>" → 第 n 篇 */
-async function serveCollection(env: Env, page: PageRow, docPath: string, saveToken?: string): Promise<Response> {
+async function serveCollection(
+  env: Env,
+  page: PageRow,
+  docPath: string,
+  request: Request,
+  saveToken?: string,
+  reviewCtx?: ReviewRenderContext,
+): Promise<Response> {
   const idxObj = await env.BUCKET.get(page.object_key);
   if (!idxObj) return htmlResp(notFoundPage(), 404);
   const index = JSON.parse(await idxObj.text()) as CollectionIndex;
-  const navDocs = index.docs.map((d, i) => ({ index: i + 1, title: d.title }));
+  const navDocs: NavDoc[] = index.docs.map((d, i) => ({ index: i + 1, title: d.title }));
   // 篇目与 index.json 同目录(v1: pages/<slug>/;vN: pages/<slug>/v<n>/)
   const dir = page.object_key.replace(/index\.json$/, "");
   const updated = page.version > 1 && page.updated_at ? page.updated_at : null;
+
+  let summary: ReviewVersionSummary | undefined;
+  if (page.approval_enabled && reviewCtx) {
+    const rows = await loadReviewRows(env, page.slug);
+    const docs: DocInfo[] = index.docs.map((d, i) => ({ index: i + 1, title: d.title }));
+    summary = aggregateVersion(page.version, docs, rows);
+    navDocs.forEach((d, i) => { d.status = summary!.docs[i]?.status; });
+  }
 
   const path = docPath.replace(/\/+$/, "") || "/";
   if (path === "/") {
     const date = new Date(page.created_at * 1000).toISOString().slice(0, 10);
     let meta = `${index.docs.length} 篇 · ${date} 分享`;
     if (updated) meta += ` · 更新于 ${new Date(updated * 1000).toISOString().slice(0, 10)}`;
-    return htmlResp(tocPage(index.title, navDocs, meta, saveToken), 200);
+    const reviewLine = summary
+      ? {
+          overallStatus: summary.overallStatus,
+          approved: summary.counts.approved,
+          total: summary.counts.total,
+          changesRequested: summary.counts.changesRequested,
+          pending: summary.counts.pending + summary.counts.updatedPending,
+        }
+      : undefined;
+    return pageHtmlResp(tocPage(index.title, navDocs, meta, saveToken, reviewLine), 200, request, page.slug);
   }
 
   const m = path.match(/^\/(\d+)$/);
@@ -868,14 +1560,148 @@ async function serveCollection(env: Env, page: PageRow, docPath: string, saveTok
   const obj = await env.BUCKET.get(`${dir}${n}.${doc.ext}`);
   if (!obj) return htmlResp(notFoundPage(), 404);
 
+  const nav: CollectionNav = { collectionTitle: index.title, docs: navDocs, current: n };
+  const review = summary && reviewCtx
+    ? buildReviewPageData(summary, n, reviewCtx.reviewer, true, reviewCtx.reviewed)
+    : undefined;
+
   if (doc.ext === "md") {
     const { html: article, toc } = renderMarkdown(await obj.text());
-    const nav: CollectionNav = { collectionTitle: index.title, docs: navDocs, current: n };
-    return htmlResp(readingPage({ title: doc.title, articleHtml: article, toc, nav, updatedAt: updated, saveToken }), 200);
+    return pageHtmlResp(
+      readingPage({ title: doc.title, articleHtml: article, toc, nav, updatedAt: updated, saveToken, review }),
+      200, request, page.slug
+    );
   }
-  // html 篇目:保留原样,注入一个 Shadow DOM 隔离的悬浮导航(目录+翻页,不影响用户页面)
-  const nav: CollectionNav = { collectionTitle: index.title, docs: navDocs, current: n };
-  return new Response(injectCollectionNav(await obj.text(), nav), { status: 200, headers: rawHtmlHeaders() });
+  // html 篇目:保留原样,注入一个 Shadow DOM 隔离的悬浮导航(目录+翻页+审批,不影响用户页面)
+  return new Response(fixDevReviewAction(injectCollectionNav(await obj.text(), nav, review), request, page.slug), {
+    status: 200,
+    headers: rawHtmlHeaders(),
+  });
+}
+
+// ---- 审批表态提交（同源原生表单 POST /__review → 303 回原篇） ----
+async function handleReviewSubmit(slug: string, page: PageRow, request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return htmlResp(notFoundPage(), 404);
+
+  const reqUrl = new URL(request.url);
+  const reqPath = reqUrl.pathname;
+  const basePath = reqPath.endsWith("/__review") ? reqPath.slice(0, -"/__review".length) + "/" : "/";
+  const back = (docIndex = 0) => `${basePath}${docIndex > 0 ? String(docIndex) : ""}`;
+
+  if (!page.approval_enabled) {
+    return htmlResp(reviewErrorPage("该页面未开启审批模式。", back()), 403);
+  }
+
+  // 门禁：与阅读页同一套密码 Cookie 校验（撤销的访问人立即失效）
+  const hasPagePw = !!(page.password_hash && page.password_salt);
+  const gated = hasPagePw || (await hasActiveGrants(env, slug));
+  let grantId = "";
+  if (gated) {
+    const cookie = readCookie(request, `hs_${slug}`);
+    const gid = cookie ? await verifyCookie(env.COOKIE_SIGNING_SECRET, slug, cookie) : null;
+    if (gid === "") {
+      grantId = "";
+    } else if (gid) {
+      const g = await getGrant(env, gid);
+      if (!g || g.slug !== slug || g.revoked !== 0) {
+        return htmlResp(passwordPage(false, pickLang(request), page.expires_at), 401);
+      }
+      grantId = gid;
+    } else {
+      return htmlResp(passwordPage(false, pickLang(request), page.expires_at), 401);
+    }
+  }
+
+  // 防刷限流：同一 IP 对同一 slug 每分钟 ≤ 20、每小时 ≤ 100
+  const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
+  const minuteKey = `rv:m:${ip}:${slug}:${Math.floor(Date.now() / 60_000)}`;
+  const hourKey = `rv:h:${ip}:${slug}:${Math.floor(Date.now() / 3_600_000)}`;
+  const mCount = Number((await env.RATELIMIT.get(minuteKey)) ?? "0");
+  const hCount = Number((await env.RATELIMIT.get(hourKey)) ?? "0");
+  if (mCount >= 20 || hCount >= 100) {
+    return htmlResp(reviewErrorPage("提交过于频繁，请稍后再试。", back()), 429);
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return htmlResp(reviewErrorPage("提交内容无效，请重新填写。", back()), 400);
+  }
+
+  // 篇目定位：单篇 doc_index=0；合集 1..N（校验越界）
+  const isCollection = page.object_key.endsWith("/index.json");
+  let docIndex = 0;
+  let revDocTitle = page.filename || slug;
+  if (isCollection) {
+    const idxObj = await env.BUCKET.get(page.object_key);
+    if (!idxObj) return htmlResp(notFoundPage(), 404);
+    const index = JSON.parse(await idxObj.text()) as CollectionIndex;
+    const n = Number(String(form.get("doc") ?? "").trim());
+    if (!Number.isInteger(n) || n < 1 || n > index.docs.length) {
+      return htmlResp(reviewErrorPage("篇目无效，请回到目录重新选择。", back()), 400);
+    }
+    docIndex = n;
+    revDocTitle = truncChars((index.docs[n - 1]?.title || `第 ${n} 篇`).trim(), 200);
+  } else {
+    const rawDoc = String(form.get("doc") ?? "0").trim();
+    if (rawDoc !== "" && rawDoc !== "0") {
+      return htmlResp(reviewErrorPage("篇目无效，请返回阅读页重试。", back()), 400);
+    }
+    // 单篇冗余存标题（md 取首个 # / html 取 <title>），便于历史归档展示
+    const curObj = await env.BUCKET.get(page.object_key);
+    if (curObj) {
+      const text = await curObj.text();
+      const ext = page.object_key.endsWith(".md") ? "md" : "html";
+      revDocTitle = truncChars(docTitle(text, ext, page.filename || slug), 200);
+    }
+  }
+  const backHref = `${back(docIndex)}#review`;
+
+  // 审稿人称呼：每人一链有 label → 服务端强制用 label（不可冒充）；否则必填（1–50 字符）
+  let reviewerName = "";
+  if (grantId) {
+    const g = await getGrant(env, grantId);
+    if (!g || g.slug !== slug || g.revoked !== 0) {
+      return htmlResp(passwordPage(false, pickLang(request), page.expires_at), 401);
+    }
+    const label = (g.label || "").trim();
+    if (label) {
+      reviewerName = truncChars(label, 50);
+    } else {
+      reviewerName = String(form.get("reviewer") ?? "").trim();
+      if (!reviewerName) return htmlResp(reviewErrorPage("请填写你的称呼。", backHref), 400);
+      reviewerName = truncChars(reviewerName, 50);
+    }
+  } else {
+    reviewerName = String(form.get("reviewer") ?? "").trim();
+    if (!reviewerName) return htmlResp(reviewErrorPage("请填写你的称呼。", backHref), 400);
+    reviewerName = truncChars(reviewerName, 50);
+  }
+
+  // 表态与意见：「需修改」必须带意见；「通过」可留空
+  const decision = String(form.get("decision") ?? "").trim();
+  if (decision !== "approved" && decision !== "changes_requested") {
+    return htmlResp(reviewErrorPage("表态无效，请重新选择「通过」或「需修改」。", backHref), 400);
+  }
+  const rawComment = String(form.get("comment") ?? "").replace(/\r\n/g, "\n").trim();
+  const comment = rawComment ? truncChars(rawComment, 2000) : null;
+  if (decision === "changes_requested" && !comment) {
+    return htmlResp(reviewErrorPage("选择「需修改」时请填写修改意见。", backHref), 400);
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO reviews (id, slug, page_version, doc_index, doc_title, grant_id, reviewer_name, decision, comment, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    randomToken(9), slug, page.version, docIndex, revDocTitle,
+    grantId || null, reviewerName, decision, comment, now()
+  ).run();
+  await env.RATELIMIT.put(minuteKey, String(mCount + 1), { expirationTtl: 120 });
+  await env.RATELIMIT.put(hourKey, String(hCount + 1), { expirationTtl: 3600 });
+
+  const loc = `${back(docIndex)}?reviewed=${decision}#review`;
+  return new Response(null, { status: 303, headers: { Location: loc, "Cache-Control": "no-store" } });
 }
 
 /** 第一方外壳:每次响应一个 nonce,外壳内联脚本带 nonce,正文注入的脚本进不来 */
