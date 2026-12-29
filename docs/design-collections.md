@@ -122,8 +122,8 @@ POST /publish
 
 | 项 | 匿名 | 登录 |
 |---|---|---|
-| 篇数 | ≤ 10 | ≤ 50 |
-| 总体积 | ≤ 1 MB(沿用 ANON_MAX_SIZE_BYTES) | ≤ 5 MB(新 COLLECTION_MAX_SIZE_BYTES) |
+| 篇数 | ≤ 5 | ≤ 50 |
+| 总体积 | ≤ 512 KB(沿用 ANON_MAX_SIZE_BYTES) | ≤ 50 MB(COLLECTION_MAX_SIZE_BYTES) |
 | 频率 | 一个合集 = 一次发布 | 同左 |
 
 ### 修改与删除

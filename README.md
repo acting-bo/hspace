@@ -108,7 +108,7 @@ Machine-readable **OpenAPI 3 spec** at [`/openapi.json`](https://html-share.kzha
 | DELETE | `/pages/:slug/grants/:id` | Revoke one recipient (takes effect immediately) | Bearer |
 | GET | `/pages` | List your pages | Bearer |
 
-Anonymous vs. signed-in (thresholds in `backend/wrangler.toml`). Anonymous is deliberately kept light so heavy/serious use has a reason to sign in (which is free): anonymous ≤ 512 KB, ≤ 7 days (one-shot, no renewal), ≤ 5 docs/collection, 20/hr & 50/day, must keep a password, and **no per-recipient links or version history**. Signed-in ≤ 2 MB (5 MB per collection), up to 30 days per term (renewable), 50-doc collections, per-recipient links, version history/rollback, no daily cap. **Every link expires — there are no permanent links** (renew before it lapses; abandon and it self-cleans). The one thing that stays frictionless anonymously: publishing a single draft in ~30s, no signup.
+Anonymous vs. signed-in (thresholds in `backend/wrangler.toml`). Anonymous is deliberately kept light so heavy/serious use has a reason to sign in (which is free): anonymous ≤ 512 KB, ≤ 7 days (one-shot, no renewal), ≤ 5 docs/collection, 20/hr & 50/day, must keep a password, and **no per-recipient links or version history**. Signed-in ≤ 2 MB (50 MB per collection), up to 30 days per term (renewable), 50-doc collections, per-recipient links, version history/rollback, no daily cap. **Every link expires — there are no permanent links** (renew before it lapses; abandon and it self-cleans). The one thing that stays frictionless anonymously: publishing a single draft in ~30s, no signup.
 
 ## Legal & ops
 

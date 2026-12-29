@@ -32,7 +32,7 @@ ANON_MAX_HITS = "10000"
 # 全局匿名日上传总量(字节),超过后当天匿名发布 503 熔断
 ANON_DAILY_GLOBAL_BYTES = "524288000"   # 500 MB
 # 合集:总体积上限(登录),匿名沿用 ANON_MAX_SIZE_BYTES
-COLLECTION_MAX_SIZE_BYTES = "5242880"   # 5 MB
+COLLECTION_MAX_SIZE_BYTES = "52428800"  # 50 MB
 # 合集:篇数上限
 ANON_MAX_DOCS = "5"               # 匿名尝鲜额度;更多→登录
 MAX_DOCS = "50"

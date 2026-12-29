@@ -210,3 +210,12 @@ positioning §9 第 2 项落地。两个显式决策先行(#19 原文要求「�
 ## 度量前置(已就绪)
 
 第一方埋点已接:落地页 `/e` beacon → D1 `metrics`(pv/install/try/gh/vsx,按天+语言)。查询见 [operations.md](operations.md)。用于验证"英文默认"假设(pv 中英占比)与安装转化。
+
+## 2026-12-29 · 登录合集总体积上限 5 MB → 50 MB
+
+**决定:按 Lance 要求,登录用户合集总体积上限放宽到 50 MB(`COLLECTION_MAX_SIZE_BYTES` 5,242,880 → 52,428,800 字节);单篇 2 MB、匿名各档、篇数上限(匿名 5 / 登录 50)不变。**
+
+- 动机:VGEE-989 的 13 篇审稿页合计 9.45 MB,超过原 5 MB 合集上限,登录后也无法作为一个合集上传。
+- 边界:只放宽登录合集总量;匿名上限(512 KB / 5 篇)、发布限速(每 IP 20/时、匿名 50/天)、匿名日总量 500 MB 都不动。
+- 平台注意:Cloudflare Workers 单请求体上限 100 MB、内存 128 MB;50 MB 是产品策略上限,实际接近上限的超大合集可能先撞 Worker 内存,正常十几 MB 的审稿合集不受影响。
+- 同步文档:`backend/wrangler.toml`、`README.md`、`README.zh-CN.md`、`docs/design-collections.md`。
