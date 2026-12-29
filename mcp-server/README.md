@@ -32,7 +32,7 @@ npx --package=hspace-mcp hspace publish report.md
 
 | 命令 | 作用 |
 |---|---|
-| `hspace publish <文件\|目录\|->` | 发布;一律自动生成 4 位密码 |
+| `hspace publish <文件\|目录\|->` | 发布;一律自动生成 4 位密码;`--approval` 开启审批模式 |
 | `hspace update <slug> <文件\|目录>` | 换内容,**链接不变**(别重新发布) |
 | `hspace passwd <slug>` | 改密码(新密码从 stdin 读,留空自动生成) |
 | `hspace ls` | 列出稿(登录=账户全部;未登录=本机记下的) |
@@ -41,10 +41,13 @@ npx --package=hspace-mcp hspace publish report.md
 | `hspace grants <slug>` / `revoke <slug> <id>` | 看访问人 / 踢掉某个人(即时生效,不动其他人) |
 | `hspace renew <slug>` | 续期(需登录;每期最长 30 天) |
 | `hspace versions\|restore <slug>` | 版本历史 / 回滚(需登录) |
+| `hspace reviews <slug> [--all]` | 拉取审批结果与修改意见(`--all` 含历史版本归档) |
 | `hspace rm <slug>` | 删除,链接立即失效 |
 | `hspace login` / `logout` / `whoami` | 账户(API key 从 **stdin** 读,不写进命令行) |
 
-`--json` 给脚本用,`--expires <天>` 定有效期(1–30),`hspace help` 看全部。
+`--json` 给脚本用,`--expires <天>` 定有效期(1–30),`--base-dir <目录>` 给 stdin 里的本地图片定基准目录,`hspace help` 看全部。
+
+稿里引用的本地相对图片会随发布自动上传并改写成站内引用(`/images/<id>`),和文档共用同一把密码 / 有效期 / 访问人撤销门禁;文件/目录发布按源文件目录解析,超限时自动压缩(压不进上限会明确报错)。
 
 几个刻意的设计:
 
@@ -58,10 +61,12 @@ npx --package=hspace-mcp hspace publish report.md
 
 | 工具 | 作用 |
 |---|---|
-| `publish` | 发布单个 HTML / Markdown 文档,返回链接 + 密码 |
-| `publish_collection` | 把多篇(≥2)打包成一个合集:一个链接、一个密码、一个目录页 |
+| `publish` | 发布单个 HTML / Markdown 文档,返回链接 + 密码;可选 `approval: true` 开启审批 |
+| `publish_collection` | 把多篇(≥2)打包成一个合集:一个链接、一个密码、一个目录页;可选 `approval: true` |
+| `get_reviews` | 拉取审批结果与修改意见(默认当前版;`version: "all"` 含历史归档) |
+| `update` | 改稿升版(链接不变),配合 `get_reviews` 完成「拉意见 → 改稿 → 复审」闭环 |
 
-两者默认自动生成 4 位数字密码(私密分享是产品默认);Markdown 会被渲染成排版精良的阅读页。
+发布工具默认自动生成 4 位数字密码(私密分享是产品默认);Markdown 会被渲染成排版精良的阅读页。
 
 ## 安装与配置
 

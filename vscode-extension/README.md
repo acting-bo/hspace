@@ -13,6 +13,8 @@ AI-generated demos, reports, data visualizations — you want to send them to a 
 - 🔐 **Private by default** — every publish gets a random 4-digit password; without it, nobody gets in. Viewers enter it once and stay signed in for 24 hours
 - 📋 **One paste and it's sent** — link and password land on your clipboard together; paste straight into Slack, email, or WeChat
 - 🕒 **Versioned** — the link stays the same while content evolves; view history and roll back
+- 🖼 **Local images just work** — relative images in your draft are uploaded and served behind the same password / expiry / revocation gate
+- ✅ **Approval mode** — publish with approval so reviewers can Approve / Request changes per doc without an account; results come back in the Console (`Reviews`) or via `hspace reviews` / MCP `get_reviews`
 - 👥 **Per-recipient links** — give each person their own password; see who viewed, revoke one without changing everyone else's
 - 👁 **View receipts** — refresh the panel to see how many times each link was opened
 - 🎯 **Controlled and revocable** — change the password anytime (old one dies instantly), delete the page and the link goes dark; expired pages clean themselves up
